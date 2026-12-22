@@ -1,0 +1,2278 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>A Pawn’s Journey</title>
+<meta name="claude:search" content="A small 3D house game where you hop around as a chess pawn. Walk with the joystick and use the arrow buttons to turn. It has furniture, a mirror and a checkered floor.">
+<style>
+  body { margin:0; overflow:hidden; background:#2b2233; color:#fbf1dc; font:16px/1.5 system-ui,sans-serif; }
+  header { position:fixed; top:16px; left:16px; right:120px; pointer-events:none; }
+  h1 { margin:0; font:700 30px Georgia,serif; }
+  nav { position:fixed; bottom:260px; left:16px; right:16px; display:flex; justify-content:space-between; pointer-events:none; }
+  nav button { pointer-events:auto; font-size:28px; width:72px; height:72px; border:0; border-radius:8px; background:#fbf1dc; color:#2b2233; }
+  .stick { position:fixed; bottom:96px; width:110px; height:110px; border-radius:50%; border:2px solid #fff8; background:#0006; touch-action:none; }
+  .stick span { position:absolute; left:33px; top:33px; width:44px; height:44px; border-radius:50%; background:#fff; pointer-events:none; }
+  #walk { left:16px; }
+  #press { position:fixed; right:16px; bottom:96px; display:grid; gap:8px; }
+  #press button { width:104px; height:44px; border:0; border-radius:8px; background:#fbf1dc; color:#2b2233; font:700 16px system-ui,sans-serif; touch-action:none; user-select:none; }
+  #press button:active { background:#ffd23f; }
+  #menuButton { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); padding:10px 20px; border:0; border-radius:8px; background:#fbf1dc; color:#211a14; font:700 16px system-ui,sans-serif; }
+  #menuButton { bottom:auto; top:16px; left:auto; right:16px; transform:none; }
+  #vr { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); width:min(320px,85vw); padding:14px; border:0; border-radius:8px; background:#8c2a24; color:#fbf1dc; font:700 20px system-ui,sans-serif; }
+  #vr[hidden] { display:none; }
+  .inmenu header, .inmenu .stick, .inmenu #press, .inmenu nav, .inmenu #menuButton { display:none; }
+  header { display:none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <h1>A Pawn’s Journey</h1>
+  <p>Left stick walks. In VR, push the right stick sideways to turn.</p>
+</header>
+<div class="stick" id="walk" aria-label="Walk"><span></span></div>
+<div id="press"><button>Trigger</button><button>Grip</button><button>Thumb</button></div>
+<nav><button id="left" aria-label="Turn left">↶</button><button id="view" aria-label="Switch view">👁</button><button id="right" aria-label="Turn right">↷</button></nav>
+<button id="menuButton">Menu</button>
+<button id="vr" hidden>Enter VR</button>
+<script type="module">
+import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+
+// Settings to play with
+const SQUARE = 1.2;       // metres
+const HOP_TIME = 0.42;    // seconds
+const HOP_LENGTH = 0.6;   // metres
+const HOP_HEIGHT = 0.16;  // metres
+const TILT = 0.4;         // how far the base kicks forward, in radians
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#1a2025');
+scene.fog = new THREE.Fog('#1a2025', 3, 13);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 60);
+camera.position.y = 1.6;
+camera.rotation.order = 'YXZ';
+camera.rotation.x = -0.3;
+const player = new THREE.Group(); // move this, never the camera
+const rig = new THREE.Group(); // raised or lowered to set your height
+player.add(rig);
+rig.add(camera);
+scene.add(player);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(0.8); // fewer pixels to fill, smoother head turns
+renderer.xr.setFoveation(1); // less detail at the very edges of your view
+document.body.append(renderer.domElement);
+
+const settings = { turning: 'snap30', seated: false, music: true, volume: 0.6 };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('pawnSettings'))); } catch {}
+const vrButton = document.getElementById('vr');
+async function setUpVR() {
+  if (!navigator.xr || !await navigator.xr.isSessionSupported('immersive-vr').catch(() => false)) return;
+  vrButton.hidden = false;
+  vrButton.onclick = async () => {
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+      vrButton.hidden = true;
+      session.addEventListener('end', () => { vrButton.hidden = false; rig.position.y = 0; openMenu(); });
+      await renderer.xr.setSession(session);
+      openMenu();
+    } catch (error) {
+      vrButton.textContent = 'VR did not start. Press to try again.';
+    }
+  };
+}
+setUpVR();
+scene.add(new THREE.HemisphereLight('#9fb0bd', '#2e2b28', 1.2));
+const lantern = new THREE.PointLight('#ffa34d', 18, 12, 1.6);
+lantern.position.set(0, 2.35, 0);
+scene.add(lantern);
+const daylight = new THREE.DirectionalLight('#a9c2d6', 0.9); // one cheap light for all the windows
+daylight.position.set(-3, 2, 0.5);
+scene.add(daylight);
+
+// Grime: blotches and scratches painted once and shared by every surface
+const grime = document.createElement('canvas');
+grime.width = grime.height = 256;
+const g = grime.getContext('2d');
+g.fillStyle = '#d8d2c4';
+g.fillRect(0, 0, 256, 256);
+for (let i = 0; i < 900; i++) {
+  g.fillStyle = `rgba(35,25,15,${Math.random() * 0.18})`;
+  g.beginPath();
+  g.arc(Math.random() * 256, Math.random() * 256, Math.random() ** 3 * 28 + 1, 0, 7);
+  g.fill();
+}
+g.strokeStyle = 'rgba(20,15,10,.55)';
+for (let i = 0; i < 25; i++) {
+  const x = Math.random() * 256, y = Math.random() * 256;
+  g.beginPath();
+  g.moveTo(x, y);
+  g.lineTo(x + Math.random() * 40 - 20, y + Math.random() * 40);
+  g.stroke();
+}
+const dirt = new THREE.CanvasTexture(grime);
+dirt.colorSpace = THREE.SRGBColorSpace;
+
+const mat = color => new THREE.MeshLambertMaterial({ color, map: dirt });
+function box(w, h, d, color, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+  m.position.set(x, y, z);
+  scene.add(m);
+  return m;
+}
+const at = i => (i - 2.5) * SQUARE; // centre of column or row 0 to 5
+
+for (let c = 0; c < 6; c++) for (let r = 0; r < 6; r++)
+  box(SQUARE - 0.02, 0.1, SQUARE - 0.02, (c + r) % 2 ? '#736a5c' : '#c4b89e', at(c), -0.05, at(r));
+const wall = 6 * SQUARE;
+box(wall + 0.5, 0.1, wall + 0.5, '#2a241d', 0, -0.08, 0); // solid base so nothing shows between tiles
+// Old leaded glass: a faint tint, diamond lead strips, grime and two glints
+const pane = document.createElement('canvas');
+pane.width = 512;
+pane.height = 384;
+const pc = pane.getContext('2d');
+pc.fillStyle = 'rgba(150,185,200,.14)';
+pc.fillRect(0, 0, 512, 384);
+pc.strokeStyle = 'rgba(30,28,26,.9)';
+pc.lineWidth = 4;
+for (let x = -384; x < 896; x += 85) {
+  pc.beginPath();
+  pc.moveTo(x, 0);
+  pc.lineTo(x + 384, 384);
+  pc.moveTo(x + 384, 0);
+  pc.lineTo(x, 384);
+  pc.stroke();
+}
+for (let i = 0; i < 260; i++) {
+  pc.fillStyle = `rgba(90,75,50,${Math.random() * 0.2})`;
+  const x = Math.random() * 512, y = 384 - Math.random() ** 3 * 384; // thickest along the bottom
+  pc.fillRect(x, y, 3 + Math.random() * 14, 3 + Math.random() * 10);
+}
+const paneTexture = new THREE.CanvasTexture(pane);
+paneTexture.colorSpace = THREE.SRGBColorSpace;
+const glass = new THREE.MeshBasicMaterial({ map: paneTexture, transparent: true, depthWrite: false });
+
+// Thick walls with real openings. Local x runs along the wall, local +z points into the room.
+function wallAt(turnY, color, holes = [], door = null) {
+  const side = new THREE.Group();
+  side.rotation.y = turnY;
+  side.position.set(0, 0, -wall / 2).applyAxisAngle(THREE.Object3D.DEFAULT_UP, turnY);
+  scene.add(side);
+  const add = (w, h, d, material, x, y, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+    m.position.set(x, y, z);
+    side.add(m);
+  };
+  const stone = mat(color), timber = mat('#2c2017');
+  const slab = (from, to, bottom, top) => add(to - from, top - bottom, 0.3, stone, (from + to) / 2, (bottom + top) / 2, -0.1);
+  if (door !== null) {
+    slab(-wall / 2, door - 0.65, 0, 2.8);
+    slab(door + 0.65, wall / 2, 0, 2.8);
+    slab(door - 0.65, door + 0.65, 2.2, 2.8);
+    for (const dx of [-0.62, 0.62]) add(0.12, 2.2, 0.4, timber, door + dx, 1.1, -0.1);
+    add(1.46, 0.14, 0.42, timber, door, 2.22, -0.1);
+    return;
+  }
+  if (!holes.length) return slab(-wall / 2, wall / 2, 0, 2.8);
+  slab(-wall / 2, wall / 2, 0, 1.15);
+  slab(-wall / 2, wall / 2, 2.05, 2.8);
+  let edge = -wall / 2;
+  for (const u of [...holes].sort((a, b) => a - b)) {
+    slab(edge, u - 0.6, 1.15, 2.05);
+    edge = u + 0.6;
+    // Deep timber lining, crossbars set back in the opening, stone sill and lintel
+    for (const dx of [-0.57, 0.57]) add(0.08, 0.9, 0.38, timber, u + dx, 1.6, -0.07);
+    add(1.2, 0.08, 0.38, timber, u, 2.03, -0.07);
+    add(0.06, 0.9, 0.06, timber, u, 1.6, -0.14);
+    add(1.2, 0.06, 0.06, timber, u, 1.6, -0.14);
+    const sheetOfGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.08, 0.86), glass);
+    sheetOfGlass.position.set(u, 1.6, -0.1);
+    side.add(sheetOfGlass);
+    add(1.42, 0.1, 0.5, stone, u, 1.14, -0.02);
+    add(1.4, 0.16, 0.14, stone, u, 2.13, 0.1);
+  }
+  slab(edge, wall / 2, 1.15, 2.05);
+}
+wallAt(0, '#6b675c', [], at(3));
+wallAt(Math.PI, '#6b675c', [0.65, -2.3]);
+wallAt(Math.PI / 2, '#565248', [], -0.6);
+wallAt(-Math.PI / 2, '#565248');
+
+const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(wall, wall), mat('#3a352d'));
+ceiling.rotation.x = Math.PI / 2;
+ceiling.position.y = 2.8;
+scene.add(ceiling);
+
+// The world outside: a still, overcast sky and the ruined kingdom
+const skyCanvas = document.createElement('canvas');
+skyCanvas.width = 1024;
+skyCanvas.height = 512;
+const sk = skyCanvas.getContext('2d');
+const fade = sk.createLinearGradient(0, 0, 0, 512);
+fade.addColorStop(0, '#4d5761');
+fade.addColorStop(1, '#aab4ba');
+sk.fillStyle = fade;
+sk.fillRect(0, 0, 1024, 512);
+for (let i = 0; i < 350; i++) {
+  const x = Math.random() * 1024, y = Math.random() * 400, r = 25 + Math.random() * 70;
+  const puff = sk.createRadialGradient(x, y, 0, x, y, r);
+  puff.addColorStop(0, i % 3 ? 'rgba(55,63,74,.35)' : 'rgba(195,202,208,.28)');
+  puff.addColorStop(1, 'rgba(90,100,110,0)');
+  sk.fillStyle = puff;
+  sk.fillRect(x - r, y - r, r * 2, r * 2);
+}
+const skyTexture = new THREE.CanvasTexture(skyCanvas);
+skyTexture.colorSpace = THREE.SRGBColorSpace;
+const sky = new THREE.Mesh(new THREE.CylinderGeometry(20, 20, 18, 40, 1, true),
+  new THREE.MeshBasicMaterial({ map: skyTexture, side: THREE.BackSide, fog: false }));
+sky.position.y = 4;
+scene.add(sky);
+// Neighbouring houses, packed close across a narrow alley
+const grimy = color => new THREE.MeshBasicMaterial({ color, map: dirt, fog: false });
+function street(turnY, out = wall / 2 + 2.1) {
+  const row = new THREE.Group();
+  row.rotation.y = turnY;
+  row.position.set(0, 0, -out).applyAxisAngle(THREE.Object3D.DEFAULT_UP, turnY);
+  scene.add(row);
+  const add = (w, h, d, color, x, y, z, tilt = 0) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), grimy(color));
+    m.position.set(x, y, z);
+    m.rotation.z = tilt;
+    row.add(m);
+  };
+  const plaster = ['#77705f', '#6a5549', '#5d6260', '#807560', '#554c44'];
+  for (let i = 0; i < 6; i++) {
+    const x = -6 + i * 2.35, height = 3.6 + (i * 7 % 4) * 0.45, depth = (i % 3) * 0.12;
+    add(2.33, height, 0.4, plaster[i % 5], x, height / 2 - 0.1, depth - 0.2);
+    // timber frame
+    for (const dx of [-1.12, 1.12]) add(0.1, height, 0.06, '#2b1f16', x + dx, height / 2 - 0.1, depth + 0.02);
+    for (const y of [0.85, 2.3]) add(2.33, 0.1, 0.07, '#2b1f16', x, y, depth + 0.025);
+    add(1.2, 0.07, 0.05, '#2b1f16', x - 0.55, 2.65, depth + 0.02, 0.6);
+    // windows, a few lit by candlelight
+    for (const [dx, y] of [[-0.45, 1.5], [0.5, 1.65], [0.1, 2.9]]) {
+      add(0.56, 0.7, 0.05, '#2b1f16', x + dx, y, depth + 0.03);
+      add(0.44, 0.58, 0.02, (i + Math.round(y)) % 3 ? '#1d2328' : '#c98f45', x + dx, y, depth + 0.065);
+      add(0.03, 0.58, 0.02, '#2b1f16', x + dx, y, depth + 0.08);
+      add(0.44, 0.03, 0.02, '#2b1f16', x + dx, y, depth + 0.08);
+      add(0.68, 0.06, 0.14, '#48423a', x + dx, y - 0.38, depth + 0.07);
+      add(0.14, 0.66, 0.04, '#3f2c1f', x + dx - 0.37, y, depth + 0.05, i % 2 ? 0.08 : 0);
+    }
+    add(2.5, 0.16, 0.6, '#33241f', x, height - 0.1, depth + 0.05); // eaves
+    for (let k = 0; k < 8; k++) add(0.24, 0.2, 0.1, '#47302a', x - 1.05 + k * 0.3, height + 0.04, depth + 0.3); // roof tiles
+    add(0.07, height, 0.07, '#3a3c3b', x + 0.98, height / 2 - 0.1, depth + 0.1); // drain pipe
+  }
+  // washing line strung along the alley
+  add(5, 0.015, 0.015, '#171310', 0, 2.25, 0.8);
+  ['#8b8373', '#6e2420', '#4d565c', '#9a917c'].forEach((c, i) => add(0.3, 0.42 + (i % 2) * 0.12, 0.02, c, -1.5 + i * 0.9, 2.02 - (i % 2) * 0.06, 0.8));
+}
+street(0, wall / 2 + 5.9);
+street(Math.PI);
+street(Math.PI / 2, 9.8);
+const terrain = new THREE.Mesh(new THREE.RingGeometry(5.2, 20, 48), new THREE.MeshBasicMaterial({ color: '#2b302f', fog: false }));
+terrain.rotation.x = -Math.PI / 2;
+terrain.position.y = -0.1;
+scene.add(terrain);
+
+
+// Heavy plank door facing the mirror. It doesn't open yet.
+const doorX = at(3), doorZ = wall / 2 - 0.08;
+box(1.24, 2.22, 0.05, '#1f150e', doorX, 1.11, doorZ + 0.015); // frame
+for (let i = 0; i < 5; i++) box(0.205, 2.1, 0.07, i % 2 ? '#4a2f1d' : '#3d2618', doorX - 0.42 + i * 0.21, 1.05, doorZ - 0.01);
+for (const y of [0.4, 1.65]) box(1.05, 0.09, 0.03, '#2b2825', doorX, y, doorZ - 0.055); // iron bands
+box(0.07, 0.18, 0.02, '#2b2825', doorX - 0.36, 1.05, doorZ - 0.055);
+box(0.05, 0.05, 0.07, '#8a7443', doorX - 0.36, 1.07, doorZ - 0.085); // handle
+for (let i = 0; i < 40; i++) {
+  const size = 0.04 + Math.random() * 0.12;
+  const edge = (Math.random() < 0.5 ? -1 : 1) * (wall / 2 - 0.2);
+  const along = (Math.random() - 0.5) * wall;
+  box(size, size * 0.6, size, '#4d473d', i % 2 ? edge : along, size * 0.3, i % 2 ? along : edge).rotation.y = i;
+}
+
+// Iron chandelier with six candles, hung over the middle of the room
+const flames = [];
+function fixture(geometry, material, x, y, z) {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  scene.add(m);
+  return m;
+}
+fixture(new THREE.TorusGeometry(0.55, 0.035, 8, 32), mat('#3b332b'), 0, 2.45, 0).rotation.x = Math.PI / 2;
+box(0.03, 0.8, 0.03, '#3b332b', 0, 2.85, 0);
+box(1.1, 0.03, 0.03, '#3b332b', 0, 2.45, 0);
+box(0.03, 0.03, 1.1, '#3b332b', 0, 2.45, 0);
+for (let i = 0; i < 6; i++) {
+  const x = Math.cos(i * Math.PI / 3) * 0.55, z = Math.sin(i * Math.PI / 3) * 0.55;
+  box(0.05, 0.16, 0.05, '#cfc3a4', x, 2.55, z);
+  flames.push(fixture(new THREE.ConeGeometry(0.035, 0.11, 8), new THREE.MeshBasicMaterial({ color: '#ffc04d', fog: false }), x, 2.69, z));
+}
+
+const wood = '#5a3b27', dark = '#35241a', bone = '#cbbd9c';
+function lathe(points, color, x, y, z) {
+  const m = new THREE.Mesh(new THREE.LatheGeometry(points.map(p => new THREE.Vector2(...p)), 20), mat(color));
+  m.position.set(x, y, z);
+  scene.add(m);
+}
+const post = (x, z, h) => lathe([[0, 0], [0.08, 0], [0.05, 0.08], [0.04, h - 0.16], [0.08, h - 0.13], [0.04, h - 0.11],
+  [0.07, h - 0.06], [0.05, h - 0.01], [0, h]], wood, x, 0, z); // shaped like a pawn
+function crown(x, y, z, r) { // rook battlements
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    box(0.12, 0.14, 0.12, dark, x + Math.cos(a) * r, y, z + Math.sin(a) * r).rotation.y = -a;
+  }
+}
+
+const bedStart = scene.children.length;
+// Bed for two: pawn-shaped posts, battlement headboard, checkered blanket
+const bx = (at(0) + at(1)) / 2, bz = at(0);
+box(2.1, 0.18, 1.7, wood, bx, 0.25, bz);
+box(2, 0.14, 1.64, bone, bx, 0.41, bz);
+for (const dz of [-0.4, 0.4]) box(0.4, 0.1, 0.62, '#ded3b8', bx - 0.72, 0.53, bz + dz);
+for (let i = 0; i < 6; i++) for (let j = 0; j < 8; j++)
+  box(0.21, 0.04, 0.205, (i + j) % 2 ? '#6e2420' : '#2e2522', bx - 0.22 + i * 0.21, 0.49, bz - 0.7175 + j * 0.205);
+box(0.08, 0.7, 1.7, dark, bx - 1.06, 0.6, bz);
+for (let k = -3; k <= 3; k++) box(0.1, 0.14, 0.13, dark, bx - 1.06, 1.02, bz + k * 0.23);
+for (const dx of [-1.06, 1.06]) for (const dz of [-0.85, 0.85]) post(bx + dx, bz + dz, dx < 0 ? 1.15 : 0.75);
+const bed = new THREE.Group();
+bed.position.set(bx, 0, -wall / 2 + 1.2);
+bed.rotation.y = -Math.PI / 2;
+for (const m of scene.children.slice(bedStart)) {
+  m.position.x -= bx;
+  m.position.z -= bz;
+  bed.add(m);
+}
+scene.add(bed);
+
+// Table: a turned pedestal under a chessboard top with a candle
+lathe([[0, 0], [0.32, 0], [0.3, 0.06], [0.1, 0.14], [0.07, 0.55], [0.16, 0.66], [0, 0.68]], wood, at(3), 0, at(2));
+box(0.9, 0.07, 0.9, dark, at(3), 0.71, at(2));
+for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++)
+  box(0.095, 0.01, 0.095, (i + j) % 2 ? dark : bone, at(3) - 0.3325 + i * 0.095, 0.75, at(2) - 0.3325 + j * 0.095);
+lathe([[0, 0], [0.07, 0], [0.02, 0.03], [0.02, 0.1], [0.04, 0.12], [0, 0.12]], '#8a7443', at(3) + 0.38, 0.75, at(2) + 0.38);
+box(0.03, 0.12, 0.03, bone, at(3) + 0.38, 0.92, at(2) + 0.38);
+
+// Bookcase built like a rook tower
+const sx = at(5), sz = at(4);
+lathe([[0, 0], [0.4, 0], [0.4, 0.1], [0.3, 0.2], [0, 0.2]], '#777064', sx, 0, sz);
+for (const y of [0.6, 1.05, 1.5]) {
+  box(0.56, 0.05, 0.56, wood, sx, y, sz);
+  for (let i = 0; i < 5; i++)
+    box(0.07, 0.24 + (i % 3) * 0.04, 0.3, ['#6e2420', '#3f4a3a', '#7a6440'][i % 3], sx - 0.18 + i * 0.09, y + 0.16 + (i % 3) * 0.02, sz);
+}
+for (const dx of [-0.29, 0.29]) for (const dz of [-0.29, 0.29]) box(0.08, 1.75, 0.08, dark, sx + dx, 1, sz + dz);
+box(0.72, 0.12, 0.72, dark, sx, 1.93, sz);
+crown(sx, 2.05, sz, 0.3);
+
+const mirror = new Reflector(new THREE.PlaneGeometry(1, 1.9), { textureWidth: 384, textureHeight: 640, color: '#6f6e60' });
+mirror.position.set(wall / 2 - 0.07, 1.02, -0.6);
+mirror.rotation.y = -Math.PI / 2;
+mirror.getRenderTarget().samples = 0; // no extra smoothing pass for the reflection
+// Plain dull glass shown instead whenever the reflection is switched off
+const dullGlass = new THREE.Mesh(new THREE.PlaneGeometry(1, 1.9), new THREE.MeshBasicMaterial({ color: '#3b403c' }));
+dullGlass.position.set(wall / 2 - 0.065, 1.02, -0.6);
+dullGlass.rotation.y = -Math.PI / 2;
+box(0.04, 2.04, 1.14, '#2c2017', wall / 2 - 0.04, 1.02, -0.6); // mirror frame
+scene.add(mirror);
+
+// Furniture you can't hop through: [x, z, half width, half depth]
+const furniture = [[(at(0) + at(1)) / 2, -wall / 2 + 1.2, 0.9, 1.15], [at(3), at(2), 0.45, 0.45], [at(5), at(4), 0.4, 0.4], [3.27, -2.45, 0.3, 0.55]];
+// Squares are [column, row]. A square holding furniture can't be landed on.
+const open = (c, r) => c >= 0 && c < 6 && r >= 0 && r < 6 &&
+  !furniture.some(([x, z, w, d]) => Math.abs(at(c) - x) < w && Math.abs(at(r) - z) < d);
+const cell = p => [Math.floor(p.x / SQUARE + 3), Math.floor(p.z / SQUARE + 3)];
+function pick(point) {
+  if (!point) return null;
+  const [c, r] = cell(point);
+  return open(c, r) ? new THREE.Vector3(at(c), 0, at(r)) : null;
+}
+// Walking is free, but not through walls or furniture
+const inside = (x, z) => (Math.abs(x) < wall / 2 - 0.3 && Math.abs(z) < wall / 2 - 0.3) ||
+  (x > -4.3 && x < -3.2 && z > 0.25 && z < 0.95) || // doorway
+  (x > -7.2 && x <= -4.1 && z > -1.25 && z < 2.45) || // kitchen
+  (x > 0.25 && x < 0.95 && z > -4.3 && z < -3.2) || // bedroom doorway
+  (x > -1.2 && x < 2.4 && z > -6.8 && z <= -4.1); // children's bedroom
+const free = (x, z) => inside(x, z) &&
+  !furniture.some(([fx, fz, w, d]) => Math.abs(x - fx) < w + 0.2 && Math.abs(z - fz) < d + 0.2);
+
+// A game in progress on the table
+const profiles = {
+  pawn: [[0, 0], [0.028, 0], [0.026, 0.012], [0.012, 0.022], [0.009, 0.045], [0.017, 0.05], [0.009, 0.055], [0.016, 0.067], [0.011, 0.078], [0, 0.082]],
+  rook: [[0, 0], [0.033, 0], [0.03, 0.014], [0.019, 0.025], [0.018, 0.065], [0.028, 0.072], [0.028, 0.09], [0, 0.09]],
+  knight: [[0, 0], [0.033, 0], [0.03, 0.014], [0.018, 0.028], [0.016, 0.04], [0, 0.045]],
+  bishop: [[0, 0], [0.033, 0], [0.028, 0.015], [0.012, 0.035], [0.01, 0.065], [0.019, 0.072], [0.016, 0.092], [0.004, 0.108], [0.007, 0.114], [0, 0.118]],
+  queen: [[0, 0], [0.036, 0], [0.03, 0.018], [0.013, 0.045], [0.011, 0.085], [0.022, 0.095], [0.02, 0.118], [0.006, 0.122], [0.009, 0.13], [0, 0.134]],
+  king: [[0, 0], [0.036, 0], [0.03, 0.018], [0.014, 0.045], [0.012, 0.092], [0.024, 0.102], [0.019, 0.125], [0, 0.128]]
+};
+function piece3d(type, x, y, z, color) {
+  lathe(profiles[type], color, x, y, z);
+  if (type === 'knight') {
+    box(0.024, 0.05, 0.028, color, x, y + 0.062, z);
+    box(0.02, 0.022, 0.05, color, x, y + 0.08, z - 0.016);
+  }
+  if (type === 'king') {
+    box(0.007, 0.028, 0.007, color, x, y + 0.14, z);
+    box(0.02, 0.007, 0.007, color, x, y + 0.142, z);
+  }
+}
+const white = '#e3dbc4', black = '#211b17';
+const square = i => -0.3325 + i * 0.095;
+const position = {
+  [white]: 'rook0,0 bishop2,0 queen3,1 rook5,0 king6,0 pawn0,1 pawn1,1 pawn4,2 pawn5,1 pawn6,1 pawn7,2 knight5,2 knight2,2 bishop6,3 pawn3,3 pawn2,3',
+  [black]: 'rook0,7 queen3,6 rook5,7 king6,7 pawn0,6 pawn1,5 pawn5,6 pawn6,6 pawn7,6 pawn3,4 pawn4,5 knight5,5 knight1,6 bishop4,6 bishop1,6'.replace('bishop1,6', 'bishop2,6')
+};
+for (const [color, list] of Object.entries(position))
+  for (const entry of list.split(' ')) {
+    const [, type, file, rank] = entry.match(/([a-z]+)(\d),(\d)/);
+    piece3d(type, at(3) + square(+file), 0.755, at(2) - square(+rank), color);
+  }
+for (const [dx, color] of [[-0.41, black], [0.41, white]]) piece3d('pawn', at(3) + dx, 0.75, at(2), color); // captured
+
+// Rug and two chairs at the chessboard
+box(2.3, 0.008, 2.5, '#2e1d1a', at(3), 0.004, at(2));
+box(2.05, 0.01, 2.25, '#5c2a24', at(3), 0.006, at(2));
+box(1.5, 0.012, 1.7, '#3a2a24', at(3), 0.008, at(2));
+for (const side of [-1, 1]) {
+  const z = at(2) + side * 0.78;
+  box(0.42, 0.06, 0.4, wood, at(3), 0.45, z);
+  for (const dx of [-0.17, 0.17]) for (const dz of [-0.16, 0.16]) box(0.05, 0.43, 0.05, dark, at(3) + dx, 0.215, z + dz);
+  for (const dx of [-0.17, 0.17]) post(at(3) + dx, z + side * 0.18, 1.05);
+  box(0.36, 0.14, 0.04, wood, at(3), 0.85, z + side * 0.18);
+  furniture.push([at(3), z, 0.22, 0.22]);
+}
+
+// Stone fireplace with a low fire
+const fx = -2, fz = wall / 2 - 0.25;
+for (const dx of [-0.55, 0.55]) box(0.25, 1.1, 0.4, '#56514a', fx + dx, 0.55, fz);
+box(1.5, 0.18, 0.5, '#6a645a', fx, 1.19, fz - 0.02);
+box(0.8, 1.45, 0.25, '#56514a', fx, 2.05, fz + 0.08);
+box(0.85, 1.05, 0.06, '#0e0b09', fx, 0.55, fz + 0.16);
+box(1.4, 0.07, 0.55, '#48433c', fx, 0.035, fz - 0.06);
+for (const a of [0.5, -0.5]) box(0.6, 0.09, 0.09, '#2c1c12', fx, 0.13, fz).rotation.y = a;
+for (const dx of [-0.5, 0.1, 0.5]) piece3d(dx === 0.1 ? 'king' : 'rook', fx + dx, 1.28, fz - 0.05, '#8a7443');
+furniture.push([fx, fz, 0.72, 0.28]);
+
+// Barrels and grain sacks
+for (const [x, z] of [[3.15, 3.15], [2.55, 3.2]]) {
+  lathe([[0, 0], [0.21, 0], [0.27, 0.25], [0.27, 0.45], [0.21, 0.72], [0, 0.72]], wood, x, 0, z);
+  for (const [y, r] of [[0.12, 0.248], [0.6, 0.248]]) lathe([[r, 0], [r + 0.012, 0], [r + 0.012, 0.05], [r, 0.05]], '#2b2825', x, y, z);
+}
+for (const [x, z, r] of [[3.2, 2.6, 0.22], [3.25, 0.9, 0.17]])
+  lathe([[0, 0], [r, 0.02], [r * 1.1, r], [r * 0.7, r * 1.8], [r * 0.2, r * 2], [r * 0.35, r * 2.3], [0, r * 2.3]], '#8d7a58', x, 0, z);
+furniture.push([2.85, 3.15, 0.6, 0.3], [3.2, 2.6, 0.22, 0.22], [3.25, 0.9, 0.18, 0.18]);
+
+// Nightstand and candle, against the wall beside the bed
+box(0.45, 0.55, 0.4, wood, -1.18, 0.275, -3.33);
+box(0.5, 0.05, 0.45, dark, -1.18, 0.575, -3.33);
+box(0.05, 0.14, 0.05, bone, -1.18, 0.67, -3.33);
+flames.push(fixture(new THREE.ConeGeometry(0.022, 0.07, 8), new THREE.MeshBasicMaterial({ color: '#ffc04d' }), -1.18, 0.775, -3.33));
+furniture.push([-1.18, -3.33, 0.25, 0.23]);
+
+// The tyrant king's banner, which every household must hang
+const bannerX = wall / 2 - 0.08;
+box(0.06, 0.05, 0.95, dark, bannerX, 2.3, 0.6);
+box(0.02, 1.25, 0.75, '#681b18', bannerX, 1.66, 0.6);
+box(0.015, 0.1, 0.42, '#c9a34a', bannerX - 0.02, 1.7, 0.6);
+for (const dz of [-0.17, 0, 0.17]) box(0.015, dz ? 0.2 : 0.28, 0.08, '#c9a34a', bannerX - 0.02, dz ? 1.82 : 1.86, 0.6 + dz);
+
+// Family portraits
+for (const [x, y, size] of [[1.95, 1.65, 1], [2.65, 1.5, 0.75], [3.05, 1.85, 0.6]]) {
+  const z = -wall / 2 + 0.07;
+  box(0.5 * size, 0.62 * size, 0.04, dark, x, y, z);
+  box(0.4 * size, 0.52 * size, 0.045, '#8f8468', x, y, z + 0.005);
+  box(0.16 * size, 0.22 * size, 0.05, '#3a302a', x, y - 0.11 * size, z + 0.008);
+  fixture(new THREE.CircleGeometry(0.085 * size, 16), mat('#3a302a'), x, y + 0.08 * size, z + 0.035);
+}
+
+// Baseboards along the foot of every wall, stopping either side of the door
+const edge = wall / 2 - 0.07, trim = '#2c2017';
+function skirting(width, depth, x, z) {
+  box(width, 0.14, depth, trim, x, 0.07, z);
+  box(width + 0.012, 0.025, depth + 0.012, '#46301f', x, 0.15, z);
+}
+for (const [from, to] of [[-wall / 2 + 0.05, at(3) - 0.67], [at(3) + 0.67, wall / 2 - 0.05]])
+  skirting(to - from, 0.04, (from + to) / 2, -edge);
+skirting(0.04, wall - 0.1, edge, 0);
+for (const [from, to] of [[-wall / 2 + 0.05, -0.07], [1.27, wall / 2 - 0.05]]) // gap for the kitchen doorway
+  skirting(0.04, to - from, -edge, (from + to) / 2);
+for (const [from, to] of [[-wall / 2 + 0.05, at(3) - 0.63], [at(3) + 0.63, wall / 2 - 0.05]])
+  skirting(to - from, 0.04, (from + to) / 2, edge);
+
+// Kitchen, through the doorway. x runs -7.45 to -3.85, z runs -1.5 to 2.7.
+for (let c = 0; c < 6; c++) for (let r = 0; r < 7; r++)
+  box(0.59, 0.1, 0.59, (c + r) % 2 ? '#5d5144' : '#9b8b70', -7.15 + c * 0.6, -0.05, -1.2 + r * 0.6);
+box(3.9, 0.1, 4.5, '#2a241d', -5.65, -0.08, 0.6);
+box(0.34, 0.1, 1.2, '#48433c', -3.7, -0.045, 0.6); // threshold
+box(3.9, 2.8, 0.2, '#6b604f', -5.6, 1.4, -1.6);
+box(3.9, 2.8, 0.2, '#6b604f', -5.6, 1.4, 2.8);
+box(0.3, 1.15, 4.2, '#5c5345', -7.6, 0.575, 0.6); // far wall, around its window
+box(0.3, 0.75, 4.2, '#5c5345', -7.6, 2.425, 0.6);
+for (const z of [-0.75, 1.95]) box(0.3, 0.9, 1.5, '#5c5345', -7.6, 1.6, z);
+for (const z of [0, 1.2]) box(0.38, 0.9, 0.08, '#2c2017', -7.55, 1.6, z);
+box(0.06, 0.9, 0.06, '#2c2017', -7.6, 1.6, 0.6);
+box(0.06, 0.06, 1.2, '#2c2017', -7.6, 1.6, 0.6);
+box(0.44, 0.1, 1.4, '#48423a', -7.5, 1.12, 0.6);
+const kitchenGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.14, 0.88), glass);
+kitchenGlass.position.set(-7.55, 1.6, 0.6);
+kitchenGlass.rotation.y = Math.PI / 2;
+scene.add(kitchenGlass);
+const lid = new THREE.Mesh(new THREE.PlaneGeometry(3.9, 4.2), mat('#3a352d'));
+lid.rotation.x = Math.PI / 2;
+lid.position.set(-5.6, 2.8, 0.6);
+scene.add(lid);
+
+// Counter with pots
+box(2.6, 0.82, 0.55, wood, -5.9, 0.41, -1.22);
+box(2.7, 0.07, 0.62, '#8a8172', -5.9, 0.855, -1.19);
+for (let i = 0; i < 4; i++) box(0.03, 0.6, 0.02, dark, -6.85 + i * 0.64, 0.4, -0.93);
+for (const [x, size] of [[-6.8, 1], [-6.25, 0.75], [-5.1, 0.9]])
+  lathe([[0, 0], [0.13 * size, 0], [0.17 * size, 0.09 * size], [0.13 * size, 0.2 * size], [0.15 * size, 0.22 * size], [0, 0.22 * size]], '#2b2825', x, 0.89, -1.2);
+// Hanging pans
+box(2, 0.04, 0.04, '#2b2825', -5.9, 1.95, -1.42);
+for (let i = 0; i < 4; i++) {
+  box(0.025, 0.28, 0.025, '#2b2825', -6.65 + i * 0.5, 1.8, -1.42);
+  lathe([[0, 0], [0.11 + (i % 2) * 0.03, 0], [0.13 + (i % 2) * 0.03, 0.04], [0, 0.04]], '#7a4a2c', -6.65 + i * 0.5, 1.6, -1.43);
+}
+// Table, bread, bowls and a candle
+box(1.3, 0.08, 0.8, wood, -5.7, 0.74, 0.9);
+for (const dx of [-0.55, 0.55]) for (const dz of [-0.3, 0.3]) post(-5.7 + dx, 0.9 + dz, 0.7);
+for (const [x, z] of [[-5.45, 0.7], [-5.3, 1.1]]) lathe([[0, 0], [0.05, 0], [0.1, 0.06], [0.085, 0.06], [0, 0.02]], '#8b8373', x, 0.78, z);
+box(0.04, 0.13, 0.04, bone, -5.7, 0.845, 1.1);
+flames.push(fixture(new THREE.ConeGeometry(0.022, 0.07, 8), new THREE.MeshBasicMaterial({ color: '#ffc04d' }), -5.7, 0.945, 1.1));
+// Shelf of jars
+box(1.8, 0.05, 0.26, wood, -5.5, 1.45, 2.56);
+for (let i = 0; i < 8; i++)
+  lathe([[0, 0], [0.06, 0], [0.075, 0.08], [0.04, 0.15 + (i % 3) * 0.03], [0.05, 0.18 + (i % 3) * 0.03], [0, 0.18 + (i % 3) * 0.03]],
+    ['#7a5a40', '#54605a', '#8b8373'][i % 3], -6.25 + i * 0.215, 1.475, 2.56);
+furniture.push([-5.9, -1.22, 1.35, 0.32], [-5.7, 0.9, 0.65, 0.4]);
+
+// Children's bedroom. x runs -1.4 to 2.6, z runs -7.05 to -3.85.
+for (let i = 0; i < 16; i++) box(0.245, 0.1, 3.3, i % 2 ? '#6d4c31' : '#7b573a', -1.275 + i * 0.25, -0.05, -5.45);
+box(4.3, 0.1, 3.6, '#2a241d', 0.6, -0.08, -5.45);
+box(1.2, 0.1, 0.34, '#48433c', 0.6, -0.045, -3.7); // threshold
+for (const x of [-1.5, 2.7]) box(0.2, 2.8, 3.3, '#66675f', x, 1.4, -5.45);
+box(4.4, 1.15, 0.3, '#5d5e56', 0.6, 0.575, -7.2); // far wall, around its window
+box(4.4, 0.75, 0.3, '#5d5e56', 0.6, 2.425, -7.2);
+for (const x of [-0.8, 2]) box(1.6, 0.9, 0.3, '#5d5e56', x, 1.6, -7.2);
+for (const x of [0, 1.2]) box(0.08, 0.9, 0.38, '#2c2017', x, 1.6, -7.15);
+box(0.06, 0.9, 0.06, '#2c2017', 0.6, 1.6, -7.2);
+box(1.2, 0.06, 0.06, '#2c2017', 0.6, 1.6, -7.2);
+box(1.4, 0.1, 0.44, '#48423a', 0.6, 1.12, -7.1);
+const nurseryGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.14, 0.88), glass);
+nurseryGlass.position.set(0.6, 1.6, -7.15);
+scene.add(nurseryGlass);
+const roof = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 3.3), mat('#3a352d'));
+roof.rotation.x = Math.PI / 2;
+roof.position.set(0.6, 2.8, -5.45);
+scene.add(roof);
+// Two little beds
+for (const [x, blanket] of [[-1.02, '#27415f'], [2.22, '#8c3b4a']]) {
+  box(0.72, 0.16, 1.45, wood, x, 0.22, -6.3);
+  box(0.66, 0.12, 1.38, bone, x, 0.36, -6.3);
+  box(0.7, 0.06, 0.95, blanket, x, 0.43, -6.07);
+  box(0.46, 0.09, 0.28, '#ded3b8', x, 0.46, -6.8);
+  box(0.74, 0.55, 0.07, dark, x, 0.5, -7.0);
+  for (const dx of [-0.34, 0.34]) for (const dz of [-0.7, 0.72]) post(x + dx, -6.3 + dz, dz < 0 ? 0.9 : 0.6);
+  furniture.push([x, -6.3, 0.38, 0.75]);
+}
+// Toy chest, blocks, a toy knight and drawings
+box(0.8, 0.34, 0.36, '#7a5a40', 0.6, 0.17, -6.85);
+box(0.84, 0.07, 0.4, dark, 0.6, 0.375, -6.85);
+furniture.push([0.6, -6.85, 0.42, 0.2]);
+box(1.5, 0.008, 1.2, '#3f4a5a', 0.6, 0.005, -5.4);
+for (const [x, z, c, y] of [[0.3, -5.5, '#8c3b4a', 0.06], [0.45, -5.38, '#27415f', 0.06], [0.37, -5.45, '#a8862f', 0.17], [0.95, -5.15, '#3f5a32', 0.06]])
+  box(0.11, 0.11, 0.11, c, x, y, z);
+piece3d('knight', 0.55, 0.41, -6.85, white);
+piece3d('pawn', 0.78, 0.41, -6.85, black);
+for (const [z, c] of [[-4.6, '#8c3b4a'], [-5.2, '#27415f']]) {
+  box(0.02, 0.36, 0.44, '#d8cfb8', -1.39, 1.45, z);
+  box(0.025, 0.16, 0.08, c, -1.385, 1.39, z);
+  box(0.03, 0.09, 0.09, c, -1.38, 1.53, z);
+}
+
+// Merge all the still scenery by color: far fewer draw calls, much smoother
+function bake() {
+  scene.updateMatrixWorld(true);
+  const groups = new Map();
+  scene.traverse(m => {
+    if (!m.isMesh || m === mirror || m === sky || flames.includes(m)) return;
+    const key = m.material.type + m.material.color.getHexString();
+    if (!groups.has(key)) groups.set(key, { material: m.material, meshes: [] });
+    groups.get(key).meshes.push(m);
+  });
+  for (const { material, meshes } of groups.values()) {
+    const merged = mergeGeometries(meshes.map(m => m.geometry.clone().applyMatrix4(m.matrixWorld)));
+    meshes.forEach(m => m.removeFromParent());
+    scene.add(new THREE.Mesh(merged, material));
+  }
+}
+bake();
+scene.add(dullGlass); // added after merging so it stays behind the mirror
+
+// The king's poster above the bed
+const sheet = document.createElement('canvas');
+sheet.width = 768;
+sheet.height = 576;
+const p = sheet.getContext('2d');
+p.fillStyle = '#c9b98f';
+p.fillRect(0, 0, 768, 576);
+for (let i = 0; i < 500; i++) {
+  p.fillStyle = `rgba(70,45,20,${Math.random() * 0.12})`;
+  p.fillRect(Math.random() * 768, Math.random() * 576, Math.random() * 14, Math.random() * 14);
+}
+p.strokeStyle = '#5a1210';
+p.lineWidth = 18;
+p.strokeRect(20, 20, 728, 536);
+p.textAlign = 'center';
+p.fillStyle = '#1b1210';
+p.font = 'bold 76px Georgia';
+p.fillText('THE KING IS', 384, 122);
+p.fillStyle = '#7a1512';
+p.fillText('ALWAYS WATCHING', 384, 204, 690);
+// a crown over a single staring eye
+p.fillStyle = '#1b1210';
+p.beginPath();
+[[314, 292], [314, 236], [349, 265], [384, 225], [419, 265], [454, 236], [454, 292]].forEach(([x, y], i) => i ? p.lineTo(x, y) : p.moveTo(x, y));
+p.fill();
+p.beginPath();
+p.moveTo(214, 375);
+p.quadraticCurveTo(384, 270, 554, 375);
+p.quadraticCurveTo(384, 480, 214, 375);
+p.fillStyle = '#e8dfc4';
+p.fill();
+p.lineWidth = 12;
+p.strokeStyle = '#1b1210';
+p.stroke();
+for (const [r, color] of [[48, '#7a1512'], [22, '#0d0807']]) {
+  p.fillStyle = color;
+  p.beginPath();
+  p.arc(384, 375, r, 0, Math.PI * 2);
+  p.fill();
+}
+p.fillStyle = '#1b1210';
+p.font = 'bold 42px Georgia';
+p.fillText('KNEEL. OBEY. ADVANCE.', 384, 510, 690);
+const print = new THREE.CanvasTexture(sheet);
+print.colorSpace = THREE.SRGBColorSpace;
+const poster = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.9), new THREE.MeshBasicMaterial({ map: print, color: '#c4beb2' }));
+poster.position.set((at(0) + at(1)) / 2, 1.85, -wall / 2 + 0.065);
+poster.rotation.z = -0.02; // hung a little crooked
+scene.add(poster);
+
+// The pawn. Its head is see-through from inside, so it never blocks your view.
+const pawn = new THREE.Group();
+const skin = mat('#e8e2d2');
+const iron = mat('#ece6d6');
+function part(geometry, material, y, parent = pawn) {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.y = y;
+  parent.add(m);
+  return m;
+}
+// Classic chess pawn outline, battered and bound in iron
+const outline = [[0.01,0],[0.3,0],[0.31,0.08],[0.2,0.16],[0.13,0.45],[0.1,0.78],[0.08,1]].map(([r, y]) => new THREE.Vector2(r, y));
+const body = part(new THREE.LatheGeometry(outline, 24), skin, 0.1);
+part(new THREE.CylinderGeometry(0.34, 0.36, 0.1, 24), skin, 0.05);
+for (const y of [0.1, 0.2]) part(new THREE.TorusGeometry(y === 0.1 ? 0.33 : 0.29, 0.025, 8, 24), iron, y).rotation.x = Math.PI / 2;
+
+const collar = part(new THREE.CylinderGeometry(0.125, 0.135, 0.045, 24), mat('#ece6d6'), 1.4);
+const face = new THREE.Group();
+part(new THREE.SphereGeometry(0.18, 24, 16), skin, 0, face);
+// Black dot eyes, one-sided so they are invisible from inside the head
+const eyes = [-0.062, 0.062].map(x => {
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.027, 20), new THREE.MeshLambertMaterial({ color: '#000000' })); // lit, so white eyes don't glow
+  const out = new THREE.Vector3(x, 0.025, -0.165).normalize();
+  dot.position.copy(out).multiplyScalar(0.181);
+  face.add(dot);
+  dot.quaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(out, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP));
+  return dot;
+});
+let nextBlink = 2 + Math.random() * 3;
+function blink(t) {
+  const since = t - nextBlink; // a blink lasts 0.18 s: shut, then open
+  eyes.forEach(e => e.scale.y = since > 0 && since < 0.18 ? Math.max(1 - Math.sin(since / 0.18 * Math.PI), 0.08) : 1);
+  if (since >= 0.18) nextBlink = t + 2.5 + Math.random() * 3.5;
+}
+// Leather belt with a brass buckle
+const belt = new THREE.Group();
+part(new THREE.CylinderGeometry(0.14, 0.145, 0.08, 24), mat('#ece6d6'), 0, belt);
+part(new THREE.BoxGeometry(0.085, 0.07, 0.025), mat('#c9a34a'), 0, belt).position.z = -0.148;
+pawn.add(belt);
+pawn.add(face);
+scene.add(pawn);
+scene.add(face); // the head floats free of the body
+
+player.position.set(at(2), 0, at(4));
+
+const viewCamera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 60);
+let watch = true, facing = 0;
+const eye = () => watch && !renderer.xr.isPresenting ? viewCamera : camera;
+document.getElementById('view').onclick = () => watch = !watch;
+let hop = null, goal = null, bounce = true, turned = false;
+const head = new THREE.Vector3(), look = new THREE.Vector3(), keys = {};
+const base = player.position.clone(); // where the body stands
+let stand = 1.6;
+function startHop(dx, dz) {
+  camera.getWorldPosition(head);
+  if (!free(head.x + dx, head.z)) dx = 0;
+  if (!free(head.x + dx, head.z + dz)) dz = 0;
+  if (Math.hypot(dx, dz) < 0.02) return;
+  facing = Math.atan2(-dx, -dz);
+  const from = player.position.clone().setY(0);
+  hop = { from, to: from.clone().add(new THREE.Vector3(dx, 0, dz)), t: 0 };
+}
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+
+// Hand fit in VR: fingers follow where the controller points, palms face each other
+const HAND_PITCH = -0.3; // negative tips the fingers down
+const HAND_FORWARD = 0.01; // how far the palm sits ahead of the controller, toward the fingers
+function placeHand(c) {
+  const hand = c.hand.group;
+  hand.quaternion.setFromEuler(new THREE.Euler(HAND_PITCH, 0, c.hand.side * Math.PI / 2))
+    .premultiply(c.quaternion);
+  // The grip position is the middle of your closed fist
+  hand.position.set(0, 0, 0.044 + HAND_FORWARD).applyQuaternion(hand.quaternion).negate().add(c.grip.position);
+  hand.visible = c.visible;
+}
+
+// Thumb directions, open and wrapped over a fist (x is mirrored for the right hand)
+function thumbPose(side) {
+  const aim = v => new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), v.normalize());
+  const openRoot = aim(new THREE.Vector3(0.7 * side, -0.05, -0.7));
+  const closedRoot = aim(new THREE.Vector3(0.1 * side, -0.72, -0.69));
+  // The tip only bends one way from the base joint, with no twisting
+  const bend = new THREE.Vector3(-0.65 * side, -0.4, -0.65).normalize().applyQuaternion(closedRoot.clone().invert());
+  return { openRoot, closedRoot, closedTip: aim(bend), openTip: new THREE.Quaternion() };
+}
+
+// Holding a log: each joint bends until its finger rests against the wood
+const HOLD = { r: 0.033, y: -0.049, z: 0.022 };
+function wrapAngles(y, z, lengths, radius, from, way) {
+  const reach = HOLD.r + radius * 0.92, angles = [];
+  let angle = from;
+  for (const length of lengths) {
+    const clear = a => {
+      const dy = -Math.sin(a), dz = -Math.cos(a);
+      const t = Math.min(Math.max((HOLD.y - y) * dy + (HOLD.z - z) * dz, 0), length);
+      return Math.hypot(y + dy * t - HOLD.y, z + dz * t - HOLD.z) >= reach;
+    };
+    let turned = 0;
+    while (turned < 1.7 && clear(angle + way * 0.02)) { angle += way * 0.02; turned += 0.02; }
+    angles.push(angle);
+    y -= Math.sin(angle) * length;
+    z -= Math.cos(angle) * length;
+  }
+  return angles;
+}
+
+// Hands: rounded palm, four three-joint fingers and a two-joint thumb. side is +1 left, -1 right.
+function makeHand(side) {
+  const group = new THREE.Group();
+  function shape(geometry, x, y, z) {
+    const m = new THREE.Mesh(geometry, skin);
+    m.position.set(x, y, z);
+    group.add(m);
+    return m;
+  }
+  function digit(x, y, z, lengths, radius) {
+    const joints = [];
+    let parent = group;
+    lengths.forEach((length, i) => {
+      const joint = new THREE.Group(), r = radius * (1 - i * 0.09);
+      joint.rotation.order = 'YXZ';
+      if (i === 0) joint.position.set(x, y, z);
+      else joint.position.z = -lengths[i - 1];
+      const bone = new THREE.Mesh(new THREE.CapsuleGeometry(r, length, 6, 14).rotateX(Math.PI / 2), skin);
+      bone.position.z = -length / 2;
+      joint.add(bone);
+      parent.add(joint);
+      parent = joint;
+      joints.push(joint);
+    });
+    return joints;
+  }
+  shape(new RoundedBoxGeometry(0.084, 0.03, 0.088, 5, 0.014), 0, 0, 0.044);
+  // index, middle, ring, little: position across the palm, size, spread when open
+  const fingers = [[0.03, 0.95, 0.2], [0.01, 1.05, 0.06], [-0.01, 0.98, -0.09], [-0.029, 0.8, -0.27]]
+    .map(([x, size, spread]) => {
+      const lengths = [0.031 * size, 0.023 * size, 0.018 * size], radius = 0.0105 * (0.6 + size * 0.4);
+      const [a, b, c] = wrapAngles(0, 0.004, lengths, radius, 0, 1);
+      return { spread, wrapped: [a, b - a, c - b], joints: digit(x * side, 0, 0.004, lengths, radius) };
+    });
+  const thumb = digit(0.034 * side, -0.006, 0.062, [0.04, 0.028], 0.0125);
+  // The thumb closes round the other side of the log
+  const [first, second] = wrapAngles(-0.006, 0.062, [0.04, 0.028], 0.0125, 2.6, -1).map(a =>
+    new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -Math.sin(a), -Math.cos(a))));
+  const holdThumb = { root: first, tip: first.clone().invert().multiply(second) };
+  return { group, side, fingers, thumb, thumbShape: thumbPose(side), holdThumb, log: null, wrap: 0, curl: [0, 0, 0], speed: [0, 0, 0] };
+}
+
+// On a flat screen the pawn holds its own hands, worked by three hold buttons
+const held = [false, false, false]; // trigger, grip, face buttons
+document.querySelectorAll('#press button').forEach((button, i) => {
+  button.onpointerdown = e => { button.setPointerCapture(e.pointerId); held[i] = true; };
+  button.onpointerup = button.onpointercancel = () => held[i] = false;
+});
+const flatHands = [1, -1].map(thumbSide => {
+  const hand = makeHand(thumbSide);
+  hand.group.scale.setScalar(1.8);
+  hand.group.rotation.set(-0.6, 0, thumbSide * Math.PI / 2); // palms in, thumbs up
+  pawn.add(hand.group);
+  return hand;
+});
+
+function pose(hand, wanted, dt) {
+  // A critically damped spring eases in and eases out, without overshooting
+  const stiffness = 14;
+  hand.curl.forEach((value, i) => {
+    hand.speed[i] += (stiffness * stiffness * (wanted[i] - value) - 2 * stiffness * hand.speed[i]) * dt;
+    hand.curl[i] = value + hand.speed[i] * dt;
+  });
+  const [trigger, grip, face] = hand.curl;
+  hand.fingers.forEach((f, i) => {
+    const amount = i === 0 ? trigger : grip, [a, b, c] = f.joints;
+    a.rotation.y = -hand.side * f.spread * (1 - amount); // spread when open, together in a fist
+    a.rotation.x = -0.05 - amount * 1.45;
+    b.rotation.x = -0.08 - amount * 1.65;
+    c.rotation.x = -0.05 - amount * 1.1;
+  });
+  // The thumb also wraps over a closed fist
+  const t = Math.max(face, Math.min(trigger, grip) * 0.9);
+  const [root, tip] = hand.thumb, p = hand.thumbShape, k = THREE.MathUtils.clamp(t, 0, 1);
+  root.quaternion.slerpQuaternions(p.openRoot, p.closedRoot, k);
+  tip.quaternion.slerpQuaternions(p.openTip, p.closedTip, k);
+  // With a log in the hand, the fingers settle around it
+  hand.wrap += ((hand.log ? 1 : 0) - hand.wrap) * Math.min(dt * 16, 1);
+  const w = hand.wrap;
+  if (w < 0.001) return;
+  for (const f of hand.fingers) {
+    f.joints.forEach((joint, i) => joint.rotation.x += (-f.wrapped[i] - joint.rotation.x) * w);
+    f.joints[0].rotation.y *= 1 - w;
+  }
+  root.quaternion.slerp(hand.holdThumb.root, w);
+  tip.quaternion.slerp(hand.holdThumb.tip, w);
+}
+
+function animateHands(dt) {
+  flatHands.forEach((hand, i) => {
+    hand.group.visible = !renderer.xr.isPresenting;
+    if (hand.log) hand.group.position.set(i ? 0.24 : -0.24, stand - 0.42, -0.45); // held up where you can see it
+    else hand.group.position.set(i ? 0.38 : -0.38, stand - 0.6, -0.1);
+    pose(hand, held.map(Number), dt);
+  });
+  for (const c of controllers) {
+    const buttons = c.userData.gamepad?.buttons;
+    if (!c.hand || !buttons) continue;
+    placeHand(c);
+    // 3 is the stick click; 4 and 5 are A/B or X/Y
+    const thumbDown = buttons[3]?.pressed || buttons[4]?.touched || buttons[4]?.pressed || buttons[5]?.touched || buttons[5]?.pressed;
+    pose(c.hand, [buttons[0]?.value || 0, buttons[1]?.value || 0, thumbDown ? 1 : 0], dt);
+  }
+}
+
+const ray = new THREE.Raycaster();
+const rotation = new THREE.Matrix4();
+const ground = new THREE.Plane(THREE.Object3D.DEFAULT_UP, 0);
+const controllers = [0, 1].map(i => {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', e => {
+    c.userData = e.data;
+    const side = e.data.handedness === 'left' ? 1 : -1;
+    if (c.hand?.log) reset(c.hand.log);
+    c.hand?.group.removeFromParent();
+    c.hand = makeHand(side);
+    rig.add(c.hand.group);
+  });
+  
+  
+  rig.add(c);
+  const grip = renderer.xr.getControllerGrip(i); // where your palm actually is
+  rig.add(grip);
+  c.grip = grip;
+  return c;
+});
+
+// Turn around your own head, not the centre of the room
+function turn(angle) {
+  camera.getWorldPosition(head);
+  player.position.sub(head).applyAxisAngle(THREE.Object3D.DEFAULT_UP, angle).add(head);
+  player.rotation.y += angle;
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  viewCamera.aspect = camera.aspect;
+  viewCamera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let heldTurn = 0;
+const snapAngle = () => settings.turning === 'snap45' ? Math.PI / 4 : Math.PI / 6;
+for (const [id, way] of [['left', 1], ['right', -1]]) {
+  const button = document.getElementById(id);
+  button.onclick = () => { if (settings.turning.startsWith('snap')) camera.rotation.y += way * snapAngle(); };
+  button.onpointerdown = () => heldTurn = way;
+  button.onpointerup = button.onpointerleave = button.onpointercancel = () => heldTurn = 0;
+}
+
+// Landing: a low thud and a puff of dust
+let settle = 1, audio;
+const lastDir = new THREE.Vector3(0, 0, -1);
+const dust = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 32), new THREE.MeshBasicMaterial({ color: '#8d8371', transparent: true, opacity: 0, depthWrite: false }));
+dust.rotation.x = -Math.PI / 2;
+scene.add(dust);
+const wake = () => { audio ||= new AudioContext(); audio.resume(); };
+addEventListener('pointerdown', wake);
+addEventListener('keydown', wake);
+controllers.forEach(c => c.addEventListener('selectstart', wake));
+function land() {
+  settle = 0;
+  dust.position.set(base.x, 0.015, base.z);
+  if (!audio) return;
+  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
+  tone.frequency.setValueAtTime(130, now);
+  tone.frequency.exponentialRampToValueAtTime(45, now + 0.12);
+  volume.gain.setValueAtTime(0.35, now);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+  tone.connect(volume).connect(audio.destination);
+  tone.start(now);
+  tone.stop(now + 0.17);
+}
+
+// On-screen joysticks for flat play: x and y run from -1 to 1
+function joystick(id, onRelease) {
+  const pad = document.getElementById(id), knob = pad.firstElementChild, value = { x: 0, y: 0, held: false };
+  const move = e => {
+    if (!value.held) return;
+    const box = pad.getBoundingClientRect();
+    let x = (e.clientX - box.left) / box.width * 2 - 1, y = (e.clientY - box.top) / box.height * 2 - 1;
+    const length = Math.max(Math.hypot(x, y), 1);
+    value.x = x / length;
+    value.y = y / length;
+    knob.style.transform = `translate(${value.x * 32}px, ${value.y * 32}px)`;
+  };
+  const end = () => {
+    if (!value.held) return;
+    value.held = false;
+    value.x = value.y = 0;
+    knob.style.transform = '';
+    onRelease?.();
+  };
+  pad.onpointerdown = e => { pad.setPointerCapture(e.pointerId); value.held = true; move(e); };
+  pad.onpointermove = move;
+  pad.onpointerup = pad.onpointercancel = end;
+  return value;
+}
+const walkStick = joystick('walk');
+
+// Wardrobe: opens to change your pawn's look
+const wardrobe = new THREE.Group();
+wardrobe.position.set(3.27, 0, -2.45);
+wardrobe.rotation.y = -Math.PI / 2; // front faces into the room
+scene.add(wardrobe);
+function piece(parent, w, h, d, color, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+piece(wardrobe, 1.1, 2, 0.04, '#241811', 0, 1.05, -0.26); // back
+for (const x of [-0.53, 0.53]) piece(wardrobe, 0.05, 2, 0.54, '#4a2f1d', x, 1.05, 0);
+for (const y of [0.08, 2.04]) piece(wardrobe, 1.16, 0.1, 0.6, '#35241a', 0, y, 0);
+for (let i = -2; i <= 2; i++) piece(wardrobe, 0.12, 0.14, 0.12, '#35241a', i * 0.25, 2.16, 0.22); // battlements
+piece(wardrobe, 1, 0.03, 0.03, '#2b2825', 0, 1.7, 0); // rail
+['#6e2420', '#3f4a3a', '#57503f', '#2e2a35'].forEach((c, i) => piece(wardrobe, 0.1, 0.75, 0.36, c, -0.33 + i * 0.22, 1.3, 0));
+const doors = [-1, 1].map(side => {
+  const hinge = new THREE.Group();
+  hinge.position.set(side * 0.53, 0, 0.29);
+  wardrobe.add(hinge);
+  piece(hinge, 0.52, 1.88, 0.04, '#5a3b27', -side * 0.265, 1.06, 0);
+  piece(hinge, 0.36, 0.7, 0.02, '#4a2f1d', -side * 0.265, 1.48, 0.025);
+  piece(hinge, 0.36, 0.7, 0.02, '#4a2f1d', -side * 0.265, 0.62, 0.025);
+  piece(hinge, 0.04, 0.14, 0.05, '#c9a34a', -side * 0.47, 1.05, 0.04);
+  return { hinge, side };
+});
+
+// Sharp mirror up close, cheap and blurry from across the room
+let sharp = null;
+function mirrorDetail() {
+  const distance = Math.hypot(head.x - mirror.position.x, head.z - mirror.position.z);
+  // The reflection draws the whole room again for each eye, so only run it when you're close enough to care
+  mirror.visible = roomOf(head) === 0 && distance < (mirror.visible ? 3.2 : 2.9);
+  const near = distance < (sharp ? 1.8 : 1.5); // the gap stops it flickering at the boundary
+  if (near === sharp) return;
+  sharp = near;
+  mirror.getRenderTarget().setSize(near ? 384 : 160, near ? 720 : 300);
+}
+
+// A short falling tone: clicks, latches and door thumps
+function thud(pitch, length, loud, delay = 0) {
+  if (!audio) return;
+  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime + delay;
+  tone.type = 'triangle';
+  tone.frequency.setValueAtTime(pitch, now);
+  tone.frequency.exponentialRampToValueAtTime(pitch * 0.5, now + length);
+  volume.gain.setValueAtTime(loud, now);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + length);
+  tone.connect(volume).connect(audio.destination);
+  tone.start(now);
+  tone.stop(now + length + 0.02);
+}
+
+// Fire: a soft rumble and hiss with clusters of sharp crackles, louder the closer you stand
+let fire = null, blaze = 0; // blaze: 0 is a dying fire, 3 is roaring
+function fireLoop() {
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, rate * 9, rate), data = buffer.getChannelData(0);
+  let brown = 0;
+  for (let i = 0; i < data.length; i++) {
+    const white = Math.random() * 2 - 1, t = i / rate;
+    brown = (brown + white * 0.02) / 1.02;
+    const breathe = 0.8 + 0.2 * Math.sin(t * Math.PI * 2 / 3) * Math.sin(t * Math.PI * 2 / 1.8);
+    data[i] = brown * 1.6 * breathe + white * 0.006;
+  }
+  const spark = (start, seconds, loud, tone) => {
+    let last = 0;
+    for (let i = 0; i < seconds * rate && start + i < data.length; i++) {
+      last += (Math.random() * 2 - 1 - last) * tone; // smaller tone = duller sound
+      data[start + i] += last * loud * Math.exp(-6 * i / (seconds * rate));
+    }
+  };
+  for (let n = 0; n < 45; n++) { // little bursts of crackles
+    let at = Math.floor(Math.random() * (data.length - rate));
+    for (let k = 1 + Math.random() * 5; k > 0; k--) {
+      spark(at, 0.002 + Math.random() * 0.008, 0.15 + Math.random() ** 3 * 0.7, 0.8);
+      at += Math.floor(Math.random() * rate * 0.06);
+    }
+  }
+  for (let n = 0; n < 6; n++) spark(Math.floor(Math.random() * (data.length - rate)), 0.05, 0.6, 0.12); // logs popping
+  return buffer;
+}
+function fireSound() {
+  if (!audio) return;
+  if (!fire) {
+    const source = audio.createBufferSource();
+    fire = audio.createGain();
+    fire.gain.value = 0;
+    source.buffer = fireLoop();
+    source.loop = true;
+    source.connect(fire).connect(audio.destination);
+    source.start();
+  }
+  const distance = Math.hypot(head.x + 2, head.z - (wall / 2 - 0.25));
+  const closeness = THREE.MathUtils.clamp(1 - (distance - 0.6) / 1.8, 0, 1); // fades out within 2.4 m
+  fire.gain.setTargetAtTime((0.006 + 0.13 * closeness ** 3) * (1 + blaze * 0.25), audio.currentTime, 0.2);
+}
+
+// 0 main room, 1 kitchen, 2 children's bedroom
+function roomOf(p) { return p.x < -wall / 2 - 0.1 ? 1 : p.z < -wall / 2 - 0.1 ? 2 : 0; }
+
+// The family: your wife, son and daughter
+const kitchenArea = { x: [-7.1, -4.2], z: [-1.2, 2.4], door: [-4.25, 0.6], out: [-3.25, 0.6] };
+const bedroomArea = { x: [-0.5, 1.7], z: [-6.3, -4.3], door: [0.6, -4.25], out: [0.6, -3.25] };
+const mainArea = { x: [-3.1, 3.1], z: [-3.1, 3.1] };
+function pathClear(x1, z1, x2, z2) {
+  const steps = Math.ceil(Math.hypot(x2 - x1, z2 - z1) / 0.15);
+  for (let i = 1; i <= steps; i++)
+    if (!free(x1 + (x2 - x1) * i / steps, z1 + (z2 - z1) * i / steps)) return false;
+  return true;
+}
+function relative({ size, color, sash, home, start, extra }) {
+  const root = new THREE.Group(), swing = new THREE.Group(), figure = new THREE.Group(), face = new THREE.Group();
+  const NECK = 1.3;
+  root.scale.setScalar(size);
+  swing.position.y = NECK;
+  figure.position.y = -NECK;
+  root.add(swing);
+  swing.add(figure);
+  const flesh = mat(color), band = mat(sash);
+  part(new THREE.LatheGeometry(outline, 24), flesh, 0.1, figure).scale.y = 1.2;
+  part(new THREE.CylinderGeometry(0.34, 0.36, 0.1, 24), flesh, 0.05, figure);
+  part(new THREE.CylinderGeometry(0.125, 0.135, 0.045, 24), band, 1.29, figure);
+  part(new THREE.CylinderGeometry(0.142, 0.148, 0.08, 24), band, 0.72, figure);
+  face.position.y = 1.5;
+  face.rotation.order = 'YXZ';
+  figure.add(face);
+  part(new THREE.SphereGeometry(0.18, 24, 16), flesh, 0, face);
+  const dots = [-0.062, 0.062].map(x => {
+    const dot = new THREE.Mesh(new THREE.CircleGeometry(0.027, 20), new THREE.MeshLambertMaterial({ color: '#000000' }));
+    const out = new THREE.Vector3(x, 0.025, -0.165).normalize();
+    dot.position.copy(out).multiplyScalar(0.181);
+    face.add(dot);
+    dot.quaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(out, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP));
+    return dot;
+  });
+  extra(face, figure);
+  root.position.set(start[0], 0, start[1]);
+  scene.add(root);
+  return { size, home, root, swing, face, dots, path: [], hop: null, wait: 1 + Math.random() * 3, yaw: Math.random() * 6, blinkAt: 1 + Math.random() * 4 };
+}
+const family = [
+  // wife: head scarf and apron
+  relative({ size: 0.93, color: '#cbbd9c', sash: '#3f5a52', home: kitchenArea, start: [-4.6, 1.8], extra: (face, figure) => {
+    part(new THREE.SphereGeometry(0.195, 24, 12, 0, Math.PI * 2, 0, 1.25), mat('#6e2420'), 0, face).rotation.x = 0.35;
+    part(new THREE.SphereGeometry(0.07, 12, 10), mat('#6e2420'), -0.03, face).position.z = 0.19;
+    part(new THREE.CylinderGeometry(0.15, 0.23, 0.5, 20, 1, true, Math.PI - 0.9, 1.8), mat('#d8cfb8'), 0.45, figure);
+  } }),
+  // son: flat cap
+  relative({ size: 0.62, color: '#b5aa8e', sash: '#27415f', home: mainArea, start: [-1.6, 0.8], extra: face => {
+    part(new THREE.CylinderGeometry(0.15, 0.19, 0.07, 20), mat('#27415f'), 0.15, face);
+    part(new THREE.BoxGeometry(0.19, 0.025, 0.1), mat('#27415f'), 0.125, face).position.z = -0.18;
+  } }),
+  // daughter: a bow
+  relative({ size: 0.55, color: '#d3c5a3', sash: '#8c3b4a', home: mainArea, start: [1.8, 0.6], extra: face => {
+    for (const side of [-1, 1]) {
+      const loop = part(new THREE.ConeGeometry(0.06, 0.13, 10), mat('#8c3b4a'), 0.19, face);
+      loop.position.x = side * 0.065;
+      loop.rotation.z = side * Math.PI / 2;
+    }
+    part(new THREE.SphereGeometry(0.03, 10, 8), mat('#8c3b4a'), 0.19, face);
+  } })
+];
+
+family[1].side = -1; // your son keeps to the left
+family[2].side = 1; // your daughter to the right
+
+// Things they sometimes say as you come close: wife, son, daughter
+const LINES = [
+  [ // your wife, to her husband
+    'Eat something before they call you, love.', 'You were talking in your sleep again.', 'Promise me you will come home to me.',
+    'I married a farmer, not a soldier.', 'Keep your voice down about the king. Please.', 'The children copy everything you do.',
+    'Hold me a moment before you go.', 'I mended your collar. Try to keep it clean.', 'If they call you, I am going to worry all night.',
+    'Do you remember life before the banners?',
+    'You look tired. Sit with me a while.', 'We are nearly out of flour again.', 'Your daughter has your stubbornness.', 'I dreamed the walls had eyes.', 'Whatever they offer you, come back the same man.', 'The soup is hot. Do not let it go cold.', 'I still remember the day you asked for my hand.', 'The neighbour was taken in the night. Say nothing.', 'You cannot step backwards. Think before you move.', 'Kiss the children before you leave.', 'I would rather have a living pawn than a dead hero.', 'Did you bar the door last night?',
+    "There you are. I was starting to worry.", "Taste this and tell me it needs salt.", "Your mother sent word. She is safe, for now.", "When this is over, let us plant a garden.", "I hear marching in the night.", "Do you still love my cooking? Lie if you must.", "Stand still. You have soot on your head.", "I will leave a candle burning for you.", "Do not volunteer for anything. Promise."
+  ],
+  [ // your son, to his father
+    'When I am big, I will march beside you, Father!', 'Father, can a pawn ever go backwards?', 'I practised my strike, Father. Watch!',
+    'Are you scared of the king, Dad?', 'I will look after Mother while you are gone.', 'Teach me to fight like you, Father.',
+    'The other boys say you are very brave.', 'Dad, why can the knights jump and we cannot?',
+    'Father, I drew you wearing a crown!', 'Can I hold your sword? Just once?', 'I beat my sister at chess. She says I cheated.', 'Dad, what does tyrant mean?', 'I am nearly as tall as you now.', 'Did you ever meet a bishop, Father?', 'When the boots come, I will hide her first.', 'Will you play a game with me tonight?', 'Father, is it true pawns can become queens?', 'I kept watch at the window all morning.', 'You hop louder than anyone, Dad.',
+    "Father, I made a sword from a spoon!", "Race you to the fireplace!", "Is it my turn to guard the house?", "I heard the king has a hundred towers.", "Dad, show me how to capture diagonally.", "I was not scared last night. Not much.", "Can I come to the castle with you?", "Mother said no more hopping on the bed.", "One day I will protect all of us."
+  ],
+  [ // your daughter, to her father
+    'Papa! Look how high I can hop!', 'Will you be home for supper, Papa?', 'Papa, I do not like the eye on the poster.',
+    'Tell me the story about the queen again.', 'I saved you the biggest piece of bread.', 'Do not go to the castle, Papa.',
+    'Can you check for knights under my bed?', 'You are my favourite pawn, Papa.',
+    'Papa, I lost a button. Do not tell Mother.', 'Can you carry me? My base is tired.', 'I made you a lucky ribbon.', 'Why do you look so worried, Papa?', 'My brother snores like a horse piece.', 'Will the king be angry if I sing?', 'I want to see a real castle one day. Just to look.', 'Spin me round, Papa!', 'I saw a black bird on the washing line.', 'You promised to mend my toy knight.', 'Goodnight comes too early when you are away.',
+    "Papa, watch me blink really fast!", "Can we keep a little knight as a pet?", "I drew our whole family on the wall.", "You smell like the fireplace.", "If you go, who will tell me stories?", "I am not tired. My eyes are just resting.", "Mother says you are brave. Are you?", "One more hop with me, Papa!", "When I grow up I will be a bishop."
+  ]
+];
+let quietUntil = 0;
+function chat(p, t) {
+  // Always answer you, but never talk over each other
+  if (t < quietUntil || t < (p.restUntil || 0)) return;
+  const lines = LINES[family.indexOf(p)];
+  let line;
+  do line = lines[Math.floor(Math.random() * lines.length)]; while (line === p.lastLine);
+  p.lastLine = line;
+  p.restUntil = t + 5;
+  quietUntil = t + 2;
+  say(p, line, t, 4);
+}
+function say(p, line, t, seconds) {
+  p.until = t + seconds;
+  if (!p.bubble) {
+    p.page = document.createElement('canvas');
+    p.page.width = 512;
+    p.page.height = 160;
+    p.words = new THREE.CanvasTexture(p.page);
+    p.words.colorSpace = THREE.SRGBColorSpace;
+    p.bubble = new THREE.Sprite(new THREE.SpriteMaterial({ map: p.words, fog: false }));
+    p.bubble.scale.set(0.8, 0.25, 1);
+    scene.add(p.bubble);
+  }
+  const c = p.page.getContext('2d');
+  c.clearRect(0, 0, 512, 160);
+  c.fillStyle = '#211a14';
+  c.beginPath();
+  c.roundRect(4, 4, 504, 152, 28);
+  c.fill();
+  c.fillStyle = '#fbf1dc';
+  c.font = '34px Georgia';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  const rows = [''];
+  for (const word of line.split(' ')) {
+    const last = rows.length - 1, longer = (rows[last] + ' ' + word).trim();
+    if (c.measureText(longer).width > 460) rows.push(word);
+    else rows[last] = longer;
+  }
+  rows.forEach((row, i) => c.fillText(row, 256, 80 + (i - (rows.length - 1) / 2) * 44));
+  p.words.needsUpdate = true;
+  p.bubble.visible = true;
+  thud(430, 0.09, 0.08);
+}
+
+// Pick a new stroll: mostly within their own room, now and then through the doorway
+function wander(p) {
+  const { x, z } = p.root.position;
+  const here = [mainArea, kitchenArea, bedroomArea][roomOf(p.root.position)];
+  if (here === mainArea) {
+    // The children often slip into their bedroom; anyone away from home heads back
+    const room = p.home === mainArea ? (Math.random() < 0.75 ? bedroomArea : kitchenArea) : p.home;
+    const chance = p.home !== mainArea ? 0.3 : room === bedroomArea ? 0.55 : 0.05;
+    if (Math.random() < chance && pathClear(x, z, ...room.out)) {
+      p.path = [[...room.out], [...room.door]];
+      return;
+    }
+  } else if (Math.random() < (here === bedroomArea ? 0.15 : here === p.home ? 0.4 : 0.5) && pathClear(x, z, ...here.door)) {
+    p.path = [[...here.door], [...here.out]];
+    return;
+  }
+  const middle = here === bedroomArea ? 0.6 : 0;
+  let [low, high] = here.x;
+  if (p.side && here !== kitchenArea) [low, high] = p.side < 0 ? [low, middle - 0.2] : [middle + 0.2, high];
+  for (let i = 0; i < 40; i++) {
+    const to = [THREE.MathUtils.randFloat(low, high), THREE.MathUtils.randFloat(...here.z)];
+    const taken = family.some(q => {
+      if (q === p) return false;
+      const spot = q.path.length ? q.path[q.path.length - 1] : [q.root.position.x, q.root.position.z];
+      return Math.hypot(to[0] - spot[0], to[1] - spot[1]) < 1;
+    });
+    if (taken) continue;
+    if (pathClear(x, z, ...to)) { p.path = [to]; return; }
+  }
+  if (here.door && pathClear(x, z, ...here.door)) p.path = [[...here.door]];
+}
+// Would hopping to this point bring them into someone else?
+function crowded(p, x, z) {
+  return family.some(q => {
+    if (q === p) return false;
+    const qx = q.hop ? q.hop.x + q.hop.dx : q.root.position.x, qz = q.hop ? q.hop.z + q.hop.dz : q.root.position.z;
+    const next = Math.hypot(x - qx, z - qz), now = Math.hypot(p.root.position.x - qx, p.root.position.z - qz);
+    return next < 0.36 * (p.size + q.size) + 0.14 && next < now; // moving apart is always fine
+  });
+}
+const turnToward = (from, to, amount) => from + Math.atan2(Math.sin(to - from), Math.cos(to - from)) * amount;
+// The family's hops: faint across the house, close to your own volume beside you. Same sound as yours.
+function footstep(p, distance) {
+  if (!audio) return;
+  const closeness = THREE.MathUtils.clamp(1 - (distance - 0.8) / 2.2, 0, 1);
+  const wallsBetween = roomOf(head) !== roomOf(p.root.position) ? 0.4 : 1;
+  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
+  tone.frequency.setValueAtTime(130, now);
+  tone.frequency.exponentialRampToValueAtTime(45, now + 0.12);
+  volume.gain.setValueAtTime((0.02 + 0.33 * closeness ** 2) * wallsBetween, now);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+  tone.connect(volume).connect(audio.destination);
+  tone.start(now);
+  tone.stop(now + 0.17);
+}
+function updateFamily(dt, t) {
+  for (const p of family) {
+    const at = p.root.position;
+    if (p.abed) { // tucked up with eyes closed
+      if (p.bubble) p.bubble.visible = false;
+      p.dots.forEach(e => e.scale.y = 0.1);
+      continue;
+    }
+    const dx = head.x - at.x, dz = head.z - at.z, distance = Math.hypot(dx, dz);
+    const noticed = distance < (p.near ? 1.35 : 1.1) && roomOf(head) === roomOf(at);
+    if (noticed && !p.near && !p.busy) chat(p, t); // only as you first step close
+    p.near = noticed;
+    if (p.bubble?.visible) {
+      p.bubble.position.set(at.x, at.y + 1.5 * p.size + 0.38, at.z);
+      if (t > p.until) p.bubble.visible = false;
+    }
+    const ease = 1 - Math.exp(-dt * 6);
+
+    // Step aside if you walk right onto them
+    if (!p.hop && !p.busy && distance < 0.55) {
+      const away = Math.atan2(-dz, -dx);
+      for (const swerve of [0, 0.8, -0.8, 1.6, -1.6, 2.4, -2.4]) {
+        const sx = Math.cos(away + swerve) * 0.5, sz = Math.sin(away + swerve) * 0.5;
+        if (!pathClear(at.x, at.z, at.x + sx, at.z + sz) || crowded(p, at.x + sx, at.z + sz)) continue;
+        p.hop = { x: at.x, z: at.z, dx: sx, dz: sz, t: 0, aside: true };
+        p.path = [];
+        p.wait = 1.5;
+        break;
+      }
+    }
+
+    if (!p.hop && p.route?.length) { // called to a particular spot
+      const [tx, tz] = p.route[0], left = Math.hypot(tx - at.x, tz - at.z);
+      if (left < 0.05) p.route.shift();
+      else {
+        const step = Math.min(left, 0.55 * p.size);
+        p.hop = { x: at.x, z: at.z, dx: (tx - at.x) / left * step, dz: (tz - at.z) / left * step, t: 0 };
+      }
+    } else if (!p.hop && !noticed && !p.busy) {
+      if (p.wait > 0) p.wait -= dt;
+      else if (!p.path.length) wander(p);
+      else {
+        const [tx, tz] = p.path[0], left = Math.hypot(tx - at.x, tz - at.z);
+        if (left < 0.05) {
+          p.path.shift();
+          if (!p.path.length) p.wait = 1 + Math.random() * 4;
+        } else {
+          const step = Math.min(left, 0.55 * p.size);
+          const dx = (tx - at.x) / left * step, dz = (tz - at.z) / left * step;
+          if (crowded(p, at.x + dx, at.z + dz)) { // wait, then pick another way
+            p.path = [];
+            p.wait = 0.4 + Math.random() * 1.2;
+          } else p.hop = { x: at.x, z: at.z, dx, dz, t: 0 };
+        }
+      }
+    }
+    // Same hop as yours: a bounce with the base kicking out ahead
+    let kick = 0;
+    if (p.hop) {
+      const h = p.hop;
+      h.t = Math.min(h.t + dt / HOP_TIME, 1);
+      at.set(h.x + h.dx * h.t, Math.sin(h.t * Math.PI) * HOP_HEIGHT * p.size, h.z + h.dz * h.t);
+      if (!h.aside) p.yaw = turnToward(p.yaw, Math.atan2(-h.dx, -h.dz), ease * 2);
+      kick = Math.sin(Math.pow(h.t, 0.65) * Math.PI) * TILT;
+      if (h.t === 1) {
+        p.hop = null;
+        footstep(p, distance);
+      }
+    }
+    // Look at you when you come close
+    const toYou = Math.atan2(-dx, -dz);
+    if (noticed && !p.hop) p.yaw = turnToward(p.yaw, toYou, ease * 0.6);
+    const neck = THREE.MathUtils.clamp(Math.atan2(Math.sin(toYou - p.yaw), Math.cos(toYou - p.yaw)), -1.2, 1.2);
+    const tip = THREE.MathUtils.clamp(Math.atan2(head.y - 1.5 * p.size, distance), -0.6, 0.7);
+    p.face.rotation.y += ((noticed ? neck : 0) - p.face.rotation.y) * ease;
+    p.face.rotation.x += ((noticed ? tip : 0) - p.face.rotation.x) * ease;
+    p.root.rotation.y = p.yaw;
+    p.swing.rotation.x = kick; // forward is local -Z, so this swings the base out in front
+    const since = t - p.blinkAt;
+    p.dots.forEach(e => e.scale.y = since > 0 && since < 0.18 ? Math.max(1 - Math.sin(since / 0.18 * Math.PI), 0.08) : 1);
+    if (since >= 0.18) p.blinkAt = t + 2.5 + Math.random() * 3.5;
+  }
+}
+
+// The title screen: a black void with a board you point at (VR) or click
+const menuScene = new THREE.Scene();
+menuScene.background = new THREE.Color('#000000');
+menuScene.add(new THREE.HemisphereLight('#ffffff', '#554433', 2));
+const sign = document.createElement('canvas');
+sign.width = 640;
+sign.height = 704;
+const signTexture = new THREE.CanvasTexture(sign);
+signTexture.colorSpace = THREE.SRGBColorSpace;
+const board = new THREE.Mesh(new THREE.PlaneGeometry(1, 1.1), new THREE.MeshBasicMaterial({ map: signTexture }));
+menuScene.add(board);
+
+const TURNS = { snap30: 'Angled 30°', snap45: 'Angled 45°', smooth: 'Smooth', off: 'Off' };
+let inMenu = true, page = 'main', buttons = [], placeIn = 1, note = '';
+function calibrate() {
+  if (!renderer.xr.isPresenting) return false;
+  rig.position.y = 1.6 - camera.position.y; // your eyes now sit at standing height
+  return true;
+}
+function save() {
+  for (const id of ['left', 'right']) document.getElementById(id).style.visibility = settings.turning === 'off' ? 'hidden' : 'visible';
+  try { localStorage.setItem('pawnSettings', JSON.stringify(settings)); } catch {}
+}
+function drawMenu() {
+  buttons = page === 'main' ? [
+    { label: 'Start game', y: 330, run: startGame },
+    { label: 'Settings', y: 450, run: () => { page = 'settings'; } }
+  ] : [
+    { label: `Turning: ${TURNS[settings.turning]}`, y: 115, run: () => {
+      const modes = Object.keys(TURNS);
+      settings.turning = modes[(modes.indexOf(settings.turning) + 1) % modes.length];
+    } },
+    { label: `Posture: ${settings.seated ? 'Seated' : 'Standing'}`, y: 200, run: () => {
+      settings.seated = !settings.seated;
+      if (!settings.seated) rig.position.y = 0;
+      else calibrate();
+      note = '';
+    } },
+    { label: 'Calibrate height', y: 285, run: () => { note = calibrate() ? 'Height set.' : 'Height calibration works in VR.'; } },
+    { label: `Music: ${settings.music ? 'On' : 'Off'}`, y: 370, run: () => {
+      settings.music = !settings.music;
+      playMusic(true, 0.5); // a preview while you choose
+    } },
+    { label: `Music volume: ${Math.round(settings.volume * 100)}%`, y: 455, run: () => {
+      settings.volume = settings.volume >= 1 ? 0.2 : Math.round((settings.volume + 0.2) * 10) / 10;
+      playMusic(true, 0.3);
+    } },
+    { label: 'Back', y: 560, run: () => { page = 'main'; note = ''; playMusic(false); } }
+  ];
+  const c = sign.getContext('2d');
+  c.fillStyle = '#000000';
+  c.fillRect(0, 0, 640, 704);
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillStyle = '#e8dfc4';
+  if (page === 'main') {
+    c.font = 'bold 76px Georgia';
+    c.fillText('A Pawn’s', 320, 100);
+    c.fillText('Journey', 320, 188);
+    c.fillStyle = '#8c2a24';
+    c.fillRect(200, 248, 240, 6);
+  } else {
+    c.font = 'bold 56px Georgia';
+    c.fillText('Settings', 320, 70);
+  }
+  for (const b of buttons) {
+    c.fillStyle = b.label === 'Start game' ? '#8c2a24' : '#2e241b';
+    c.fillRect(70, b.y, 500, 76);
+    c.fillStyle = '#fbf1dc';
+    c.font = 'bold 38px Georgia';
+    c.fillText(b.label, 320, b.y + 40);
+  }
+  c.font = '28px Georgia';
+  c.fillStyle = '#c9b98f';
+  c.fillText(note, 320, 670);
+  signTexture.needsUpdate = true;
+}
+function openMenu() {
+  playMusic(false);
+  blackout = null;
+  veil.visible = false;
+  inMenu = true;
+  page = 'main';
+  note = '';
+  heldTurn = 0;
+  placeIn = renderer.xr.isPresenting ? 12 : 1; // give the headset a moment to find you
+  menuScene.add(player);
+  document.body.classList.add('inmenu');
+  if (fire) fire.gain.value = 0;
+  drawMenu();
+}
+// ---- The day's tasks: your wife calls you over and gives them one at a time ----
+const TASKS = [
+  { short: 'Feed the fire', goal: 3, full: 'Your wife: "The fire is dying. Grip three logs by the door and throw them in."' },
+  { short: 'Cut the bread', goal: 3, full: 'Your wife: "Slice the loaf on the kitchen table, would you?"' },
+  { short: 'Spoon-sword duel', goal: 3, full: 'Your son: "Fight me, Father!" Find him, then block when the marker turns red.' },
+  { short: 'Tuck the children in', goal: 2, full: 'Your wife: "It is late. Tuck the children into bed."' }
+];
+const story = { i: 0, stage: 'wait', timer: 3, line: 0, lineTime: 0, active: false, count: 0, shown: 0, after: 0, duel: null };
+let dusk = 1;
+const add = (parent, geometry, material, x, y, z) => {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+};
+// ---- Firewood you can grab, carry and throw ----
+const bark = mat('#4a2e1b'), cutWood = mat('#b58a55');
+const logShape = new THREE.CylinderGeometry(HOLD.r, HOLD.r, 0.36, 12).rotateZ(Math.PI / 2);
+const logs = [[1.75, HOLD.r, 3.27], [1.75, HOLD.r, 3.35], [1.75, HOLD.r * 2.8, 3.31]].map(home => {
+  const mesh = add(scene, logShape, [bark, cutWood, cutWood], ...home);
+  return { mesh, home, state: 'pile', hand: null, trail: [], p: { x: 0, y: 0, z: 0 }, v: { x: 0, y: 0, z: 0 }, spin: 0, slot: null };
+});
+furniture.push([1.75, 3.31, 0.24, 0.16]);
+function reset(log) { // back to the pile
+  if (log.hand) log.hand.log = null;
+  scene.attach(log.mesh);
+  log.mesh.position.set(...log.home);
+  log.mesh.rotation.set(0, 0, 0);
+  log.mesh.scale.set(1, 1, 1);
+  Object.assign(log, { state: 'pile', hand: null });
+}
+const loose = () => logs.filter(l => l.state === 'pile' || l.state === 'rest').reverse();
+const burning = () => logs.filter(l => l.state === 'burning').length;
+const canGrab = () => !inMenu && !blackout && story.active && story.i === 0;
+function hold(hand, log, flat) {
+  hand.log = log;
+  Object.assign(log, { state: 'held', hand, trail: [] });
+  hand.group.add(log.mesh);
+  log.mesh.position.set(0, HOLD.y, HOLD.z);
+  log.mesh.rotation.set(0, 0, 0);
+  log.mesh.scale.set(flat ? 0.7 : 1, 1, 1);
+  thud(200, 0.1, 0.2);
+}
+function release(hand, velocity) {
+  const log = hand.log;
+  if (!log) return;
+  scene.attach(log.mesh);
+  log.mesh.scale.set(1, 1, 1);
+  const p = log.mesh.position;
+  Object.assign(log.p, { x: p.x, y: p.y, z: p.z });
+  Object.assign(log.v, velocity);
+  // A throw that is roughly on target gets a gentle nudge into the fire
+  const dx = fx - p.x, dz = fz - 0.05 - p.z, far = Math.hypot(dx, dz), flatSpeed = Math.hypot(velocity.x, velocity.z);
+  if (flatSpeed > 0.8 && far < 4.5 && (velocity.x * dx + velocity.z * dz) / (flatSpeed * far) > 0.88) {
+    const T = THREE.MathUtils.clamp(far / flatSpeed, 0.35, 0.9);
+    const aim = { x: dx / T, y: (0.4 - p.y) / T + 4.9 * T, z: dz / T };
+    for (const k of ['x', 'y', 'z']) log.v[k] += (aim[k] - log.v[k]) * 0.75;
+  }
+  log.spin = Math.min(Math.hypot(log.v.x, log.v.y, log.v.z) * 2, 9);
+  log.state = 'flying';
+  log.hand = hand.log = null;
+}
+// One small step of a thrown log. Returns true when it lands in the fire.
+function flight(log, dt) {
+  const p = log.p, v = log.v, floor = HOLD.r;
+  const was = { x: p.x, z: p.z }, room = roomOf(was);
+  v.y -= 9.8 * dt;
+  p.x += v.x * dt;
+  p.y += v.y * dt;
+  p.z += v.z * dt;
+  const side = Math.abs(p.x - fx);
+  if (side < 0.43 && p.y < 1.1 && p.z > fz - 0.3) return true;
+  const stone = (p.z > fz - 0.2 && side < 0.7 && p.y < 1.1) || (p.z > fz - 0.27 && side < 0.75 && p.y >= 1.1 && p.y < 2.8);
+  const thing = p.y < 0.75 && furniture.some(([x, z, w, d]) => !(x === fx && z === fz) && x !== 1.75 &&
+    Math.abs(p.x - x) < w && Math.abs(p.z - z) < d && !(Math.abs(was.x - x) < w && Math.abs(was.z - z) < d));
+  const [minX, maxX, minZ, maxZ] = [[-3.5, 3.5, -3.5, 3.5], [-7.35, -3.95, -1.4, 2.6], [-1.3, 2.5, -6.95, -3.95]][room];
+  if (stone || thing || p.x < minX || p.x > maxX || p.z < minZ || p.z > maxZ) {
+    p.x = was.x;
+    p.z = was.z;
+    v.x *= -0.3;
+    v.z *= -0.3;
+  }
+  if (p.y < floor) {
+    p.y = floor;
+    v.y = v.y < -1 ? -v.y * 0.28 : 0;
+    v.x *= 0.7;
+    v.z *= 0.7;
+    log.spin *= 0.5;
+  }
+  return false;
+}
+// Grip to pick up (touch a log, or point at it); let go to throw
+const palm = hand => hand.group.localToWorld(new THREE.Vector3(0, HOLD.y, HOLD.z));
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (!canGrab() || !c.hand || c.hand.log) return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    const at = palm(c.hand);
+    aimFrom(c);
+    const log = loose().find(l => l.mesh.position.distanceTo(at) < 0.35) ||
+      loose().find(l => withinReach(l.mesh.position) && ray.ray.intersectsSphere(new THREE.Sphere(l.mesh.position, 0.25)));
+    if (log) hold(c.hand, log, false);
+  });
+  c.addEventListener('squeezeend', () => {
+    const hand = c.hand, log = hand?.log;
+    if (!log) return;
+    const trail = log.trail, a = trail[0], b = trail[trail.length - 1], v = { x: 0, y: 0, z: 0 };
+    if (a && b && b.t > a.t) for (const k of ['x', 'y', 'z']) v[k] = THREE.MathUtils.clamp((b[k] - a[k]) / (b.t - a.t) * 1.2, -7, 7);
+    release(hand, v);
+  });
+});
+// In the window there is no real grip: the Grip button (or G) picks up, and again throws
+function flatGrip() {
+  if (renderer.xr.isPresenting || inMenu) return;
+  const hand = flatHands[1];
+  if (hand.log) {
+    camera.getWorldDirection(look);
+    const flat = Math.hypot(look.x, look.z) || 1;
+    return release(hand, { x: look.x / flat * 3, y: 2, z: look.z / flat * 3 });
+  }
+  if (!canGrab()) return;
+  const away = l => Math.hypot(l.mesh.position.x - head.x, l.mesh.position.z - head.z);
+  const log = loose().filter(l => withinReach(l.mesh.position)).sort((a, b) => away(a) - away(b))[0];
+  if (log) hold(hand, log, true);
+}
+document.querySelectorAll('#press button')[1].addEventListener('pointerdown', flatGrip);
+addEventListener('keydown', e => { if (e.code === 'KeyG' && !e.repeat) flatGrip(); });
+
+function updateLogs(dt, t) {
+  for (const log of logs) {
+    if (log.state === 'held') {
+      if (!renderer.xr.isPresenting && log.hand !== flatHands[1] || renderer.xr.isPresenting && log.hand === flatHands[1]) { reset(log); continue; }
+      const at = log.mesh.getWorldPosition(new THREE.Vector3());
+      log.trail.push({ x: at.x, y: at.y, z: at.z, t });
+      while (log.trail.length > 2 && t - log.trail[0].t > 0.09) log.trail.shift();
+    } else if (log.state === 'flying') {
+      let landed = false;
+      for (let n = 0; n < 4 && !landed; n++) landed = flight(log, dt / 4);
+      log.mesh.position.set(log.p.x, log.p.y, log.p.z);
+      log.mesh.rotation.z += log.spin * dt;
+      if (landed) feed(log);
+      else if (log.p.y <= HOLD.r + 0.001 && Math.hypot(log.v.x, log.v.y, log.v.z) < 0.25) {
+        log.state = 'rest';
+        log.mesh.rotation.set(0, log.mesh.rotation.y, 0);
+      }
+    } else if (log.state === 'burning') { // settle into the bed of the fire
+      const [x, y, z, turn] = log.slot, k = 1 - Math.exp(-dt * 9), m = log.mesh;
+      m.position.x += (x - m.position.x) * k;
+      m.position.y += (y - m.position.y) * k;
+      m.position.z += (z - m.position.z) * k;
+      m.rotation.x += (0 - m.rotation.x) * k;
+      m.rotation.y += (turn - m.rotation.y) * k;
+      m.rotation.z += (0 - m.rotation.z) * k;
+    }
+  }
+}
+
+// ---- The fire: it grows with every log until it fills the hearth ----
+const charred = new THREE.MeshLambertMaterial({ color: '#2a1810', emissive: '#c2410c', emissiveIntensity: 0.6 });
+const slots = [[fx - 0.12, 0.17, fz - 0.03, 0.4], [fx + 0.12, 0.17, fz - 0.06, -0.4], [fx, 0.24, fz - 0.03, 0.08]];
+let flare = 0;
+function feed(log) {
+  log.slot = slots[burning()];
+  log.state = 'burning';
+  log.mesh.material = [charred, charred, charred];
+  flare = 1;
+  whoosh();
+  if (story.active && story.i === 0) advance();
+}
+function whoosh() {
+  if (!audio) return;
+  const now = audio.currentTime, source = audio.createBufferSource(), tone = audio.createBiquadFilter(), volume = audio.createGain();
+  const buffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate), data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  source.buffer = buffer;
+  tone.type = 'lowpass';
+  tone.frequency.setValueAtTime(150, now);
+  tone.frequency.exponentialRampToValueAtTime(900, now + 0.25);
+  tone.frequency.exponentialRampToValueAtTime(120, now + 0.9);
+  volume.gain.setValueAtTime(0.001, now);
+  volume.gain.exponentialRampToValueAtTime(0.22, now + 0.2);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+  source.connect(tone).connect(volume).connect(audio.destination);
+  source.start(now);
+  source.stop(now + 1);
+}
+const tongue = new THREE.LatheGeometry([[0, 0], [0.7, 0.08], [1, 0.22], [0.8, 0.45], [0.42, 0.7], [0, 1]].map(([x, y]) => new THREE.Vector2(x, y)), 8);
+const tongues = [];
+// colour, opacity, how many, width, height share, depth offset
+for (const [color, opacity, count, width, share, depth] of [['#c2320a', 0.5, 9, 0.1, 1, 0.04], ['#f97316', 0.55, 8, 0.072, 0.82, -0.01], ['#ffd257', 0.65, 6, 0.045, 0.55, -0.06]]) {
+  const glow = new THREE.MeshBasicMaterial({ color, opacity, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+  for (let i = 0; i < count; i++) {
+    const across = (i + 0.5) / count * 2 - 1;
+    const m = add(scene, tongue, glow, fx, 0.09, fz + depth);
+    tongues.push({ m, across, width, share, seed: i * 2.4 + share * 11 });
+  }
+}
+const sparks = new Float32Array(60 * 3);
+const sparkShape = new THREE.BufferGeometry();
+sparkShape.setAttribute('position', new THREE.BufferAttribute(sparks, 3));
+const embers = new THREE.Points(sparkShape, new THREE.PointsMaterial({ color: '#ffb347', size: 0.018, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+embers.frustumCulled = false;
+scene.add(embers);
+const hearth = new THREE.PointLight('#ff8a2b', 2, 6, 1.6);
+hearth.position.set(fx, 0.6, fz - 0.45);
+scene.add(hearth);
+function updateFire(dt, t) {
+  blaze += (burning() - blaze) * Math.min(dt * 1.4, 1);
+  flare = Math.max(flare - dt * 0.9, 0);
+  const s = blaze / 3, spread = 0.17 + 0.2 * s;
+  for (const f of tongues) {
+    const x = f.across * spread, flick = 1 + Math.sin(t * 11 + f.seed) * 0.16 + Math.sin(t * 19 + f.seed * 3) * 0.1;
+    const tall = (0.17 + 0.68 * s) * (1 - f.across * f.across * 0.45) * f.share * flick * (1 + flare * 0.25);
+    const thick = f.width * (0.55 + 0.6 * s);
+    f.m.position.x = fx + x + Math.sin(t * 5 + f.seed) * 0.012;
+    f.m.scale.set(thick, Math.min(tall, 0.98), thick * 0.7);
+    f.m.rotation.z = Math.sin(t * 6.5 + f.seed) * 0.1 - x * 0.15;
+  }
+  const count = Math.round(8 + 52 * s);
+  for (let i = 0; i < count; i++) {
+    const age = (t * (0.45 + (i % 7) * 0.07) + i * 0.137) % 1;
+    sparks[i * 3] = fx + Math.sin(i * 12.9) * spread + Math.sin(t * 3 + i) * 0.04 * age;
+    sparks[i * 3 + 1] = 0.15 + age * (0.3 + 0.62 * s);
+    sparks[i * 3 + 2] = fz - 0.06 + Math.sin(i * 7.7) * 0.08;
+  }
+  sparkShape.setDrawRange(0, count);
+  sparkShape.attributes.position.needsUpdate = true;
+  charred.emissiveIntensity = 0.55 + Math.sin(t * 4) * 0.15;
+  hearth.intensity = (2 + 11 * s + flare * 4) * (1 + Math.sin(t * 13) * 0.08 + Math.sin(t * 7.3) * 0.06);
+}
+
+// Bread on the kitchen table, in four slices
+const crust = mat('#a57a45');
+const slices = [0, 1, 2, 3].map(i => add(scene, new THREE.CylinderGeometry(0.1, 0.1, 0.065, 16).rotateZ(Math.PI / 2), crust, -6.05 + i * 0.067, 0.87, 0.85));
+// Your son's wooden spoon
+const spoon = new THREE.Group();
+add(spoon, new THREE.BoxGeometry(0.06, 0.7, 0.06), mat('#8a6238'), 0, 0.35, 0);
+add(spoon, new THREE.SphereGeometry(0.11, 12, 10), mat('#8a6238'), 0, 0.75, 0).scale.set(1, 1.3, 0.5);
+spoon.position.set(0.36, 0.75, -0.1);
+spoon.visible = false;
+family[1].root.add(spoon);
+// Blankets drawn up once a child is tucked in
+const covers = [[-1.02, '#27415f'], [2.22, '#8c3b4a']].map(([x, c]) => {
+  const m = add(scene, new THREE.BoxGeometry(0.72, 0.14, 0.75), mat(c), x, 0.72, -5.9);
+  m.visible = false;
+  return m;
+});
+
+const marker = new THREE.Mesh(new THREE.OctahedronGeometry(0.07), new THREE.MeshBasicMaterial({ color: '#ffd23f', fog: false }));
+marker.visible = false;
+scene.add(marker);
+
+// Task text: large in front of you for 5 s, then a short line in the top left
+const slate = document.createElement('canvas');
+slate.width = 768;
+slate.height = 256;
+const slateTexture = new THREE.CanvasTexture(slate);
+slateTexture.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(1, 1 / 3),
+  new THREE.MeshBasicMaterial({ map: slateTexture, transparent: true, depthTest: false, depthWrite: false, fog: false }));
+hud.renderOrder = 998;
+hud.visible = false;
+scene.add(hud);
+function write(big, small, title = 'NEW TASK') {
+  const c = slate.getContext('2d');
+  c.clearRect(0, 0, 768, 256);
+  c.fillStyle = 'rgba(25,18,12,.88)';
+  c.textBaseline = 'middle';
+  c.textAlign = 'center';
+  if (small) {
+    c.fillRect(0, 64, 768, 128);
+    c.fillStyle = '#fbf1dc';
+    c.font = 'bold 58px Georgia';
+    c.fillText(small, 384, 130, 730);
+  } else {
+    c.fillRect(0, 0, 768, 256);
+    c.fillStyle = '#ffd23f';
+    c.font = 'bold 34px Georgia';
+    c.fillText(title, 384, 36);
+    c.fillStyle = '#fbf1dc';
+    c.font = '38px Georgia';
+    const rows = [''];
+    for (const word of big.split(' ')) {
+      const last = rows.length - 1, longer = (rows[last] + ' ' + word).trim();
+      if (c.measureText(longer).width > 710) rows.push(word);
+      else rows[last] = longer;
+    }
+    rows.forEach((row, i) => c.fillText(row, 384, 152 + (i - (rows.length - 1) / 2) * 48));
+  }
+  slateTexture.needsUpdate = true;
+}
+const progress = () => `${TASKS[story.i].short}  ${story.count}/${TASKS[story.i].goal}`;
+let small = false;
+
+// Talking with your wife in the kitchen
+const wife = family[0];
+const HER = [-5.35, -0.2], YOU = [-4.45, -0.2];
+const WORDS = [
+  ['There you are. I need you to do some things for me before we go to bed.', 'The fire is dying. Throw in three logs from beside the door.'],
+  ['That is a proper fire. Thank you.', 'Now would you slice the loaf on the table for me?'],
+  ['Your son has his spoon, and he wants a duel.', 'Go and give him one before bed.'],
+  ['It is getting late.', 'Tuck the children into bed, then we can rest.']
+];
+// A way round walls and furniture, so she can walk to the kitchen from anywhere
+function route(from, to) {
+  const G = 0.2, key = (i, j) => i + ',' + j, cell = ([x, z]) => [Math.round(x / G), Math.round(z / G)];
+  const start = cell(from), end = cell(to), came = new Map([[key(...start), null]]), queue = [start];
+  for (let n = 0; n < queue.length && !came.has(key(...end)); n++) {
+    const [i, j] = queue[n];
+    for (const [a, b] of [[i + 1, j], [i - 1, j], [i, j + 1], [i, j - 1]]) {
+      if (came.has(key(a, b)) || !free(a * G, b * G) && Math.hypot(a * G - from[0], b * G - from[1]) > 0.4) continue; // may start tight against something
+      came.set(key(a, b), [i, j]);
+      queue.push([a, b]);
+    }
+  }
+  if (!came.has(key(...end))) return [to];
+  const points = [to];
+  for (let at = came.get(key(...end)); at && came.get(key(...at)); at = came.get(key(...at))) points.unshift([at[0] * G, at[1] * G]);
+  const clear = ([ax, az], [bx, bz]) => {
+    const n = Math.ceil(Math.hypot(bx - ax, bz - az) / 0.05);
+    for (let k = 1; k <= n; k++) if (!free(ax + (bx - ax) * k / n, az + (bz - az) * k / n)) return false;
+    return true;
+  };
+  const short = [];
+  let here = from, next = 0;
+  while (next < points.length) { // keep only the corners
+    let far = points.length - 1;
+    while (far > next && !clear(here, points[far])) far--;
+    short.push(here = points[far]);
+    next = far + 1;
+  }
+  return short;
+}
+const bang = (() => {
+  const page = document.createElement('canvas');
+  page.width = page.height = 128;
+  const c = page.getContext('2d');
+  c.fillStyle = '#ffd23f';
+  c.beginPath();
+  c.arc(64, 64, 60, 0, Math.PI * 2);
+  c.fill();
+  c.fillStyle = '#211a14';
+  c.font = 'bold 96px Georgia';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText('!', 64, 70);
+  const map = new THREE.CanvasTexture(page);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const mark = new THREE.Sprite(new THREE.SpriteMaterial({ map, fog: false, depthTest: false }));
+  mark.scale.set(0.26, 0.26, 1);
+  mark.renderOrder = 997;
+  mark.visible = false;
+  scene.add(mark);
+  return mark;
+})();
+function summon() {
+  Object.assign(story, { stage: 'summon', shown: 0, after: 0 });
+  small = false;
+  write(story.i ? 'Go back to your wife in the kitchen.' : 'Your wife wants to speak with you.', '', story.i ? 'WELL DONE' : 'A CALL');
+  thud(660, 0.25, 0.12);
+  wife.busy = true;
+  wife.path = [];
+  if (wife.bubble) wife.bubble.visible = false;
+  wife.route = route([wife.root.position.x, wife.root.position.z], HER);
+}
+function startTalk(t) {
+  Object.assign(story, { stage: 'talk', line: 0, lineTime: 0 });
+  hop = null;
+  // Set you down in front of her, facing her
+  camera.getWorldPosition(head);
+  player.position.x += YOU[0] - head.x;
+  player.position.z += YOU[1] - head.z;
+  player.position.y = 0;
+  camera.getWorldDirection(look);
+  turn(Math.PI / 2 - Math.atan2(-look.x, -look.z));
+  camera.getWorldPosition(head);
+  base.set(head.x, 0, head.z);
+  facing = Math.PI / 2;
+  wife.yaw = -Math.PI / 2;
+  say(wife, WORDS[story.i][0], t, 60);
+}
+function nextLine(t) {
+  story.line++;
+  story.lineTime = 0;
+  if (story.line < WORDS[story.i].length) return say(wife, WORDS[story.i][story.line], t, 60);
+  wife.bubble.visible = false;
+  wife.busy = false;
+  wife.wait = 2;
+  story.stage = 'task';
+  beginTask();
+}
+function updateTalk(dt, t) {
+  if (story.stage === 'wait' && story.i < TASKS.length) {
+    story.timer -= dt;
+    if (story.timer <= 0) summon();
+  }
+  const at = wife.root.position;
+  bang.visible = story.stage === 'summon';
+  if (story.stage === 'summon') {
+    bang.position.set(at.x, at.y + 1.5 * wife.size + 0.4 + Math.sin(t * 4) * 0.04, at.z);
+    if (!wife.route.length && !wife.hop && !hop && roomOf(head) === 1 && Math.hypot(head.x - at.x, head.z - at.z) < 1.7) startTalk(t);
+  } else if (story.stage === 'talk') {
+    story.lineTime += dt;
+    if (story.lineTime > 4.5) nextLine(t);
+  }
+}
+
+function beginTask() {
+  Object.assign(story, { active: true, count: 0, shown: 0, duel: null });
+  small = false;
+  write(TASKS[story.i].full);
+  thud(660, 0.25, 0.12);
+  if (story.i === 3) family.slice(1).forEach((kid, k) => { // off to their own beds
+    Object.assign(kid, { abed: true, hop: null, path: [] });
+    kid.root.position.set(k ? 2.22 : -1.02, 0.62, -6.7 + 1.5 * kid.size);
+    kid.root.rotation.set(-Math.PI / 2, Math.PI, 0);
+    kid.swing.rotation.x = 0;
+    kid.face.rotation.set(0, 0, 0);
+  });
+}
+function advance() {
+  story.count++;
+  thud(330, 0.12, 0.25);
+  if (story.count < TASKS[story.i].goal) return write('', progress());
+  story.active = false;
+  story.duel = null;
+  family[1].busy = false;
+  spoon.visible = false;
+  thud(520, 0.3, 0.15, 0.12);
+  write('', story.i === TASKS.length - 1 ? 'The house is quiet.' : `Done: ${TASKS[story.i].short}`);
+  small = true;
+  story.after = 3;
+  story.i++;
+  story.stage = 'wait';
+  story.timer = 4;
+}
+// What can be used right now
+function targets() {
+  if (!story.active) return [];
+  const spot = (x, y, z, radius, use) => ({ pos: new THREE.Vector3(x, y, z), radius, use });
+  if (story.i === 0) { // the marker shows a log to grip, then where to throw it
+    if (logs.some(l => l.state === 'held')) return [spot(fx, 1.0, fz - 0.3, 0.5, () => {})];
+    const log = loose()[0];
+    return log ? [spot(log.mesh.position.x, log.mesh.position.y, log.mesh.position.z, 0.25, () => {})] : [];
+  }
+  if (story.i === 1) return [spot(-5.95, 0.9, 0.85, 0.35, () => {
+    const slice = slices[story.count];
+    slice.position.x -= 0.09;
+    slice.position.y = 0.83;
+    slice.rotation.z = 1.35;
+    advance();
+  })];
+  if (story.i === 2) {
+    const son = family[1].root.position;
+    return story.duel ? [] : [spot(son.x, 0.7, son.z, 0.5, () => {
+      story.duel = { t: 0, blocked: false };
+      family[1].busy = true;
+      family[1].path = [];
+      spoon.visible = true;
+    })];
+  }
+  return family.slice(1).map((kid, k) => covers[k].visible ? null : spot(k ? 2.22 : -1.02, 0.65, -6.1, 0.55, () => {
+    covers[k].visible = true;
+    dusk -= 0.22; // the house grows darker
+    advance();
+  })).filter(Boolean);
+}
+const withinReach = pos => roomOf(head) === roomOf(pos) && Math.hypot(head.x - pos.x, head.z - pos.z) < 2.2;
+function block() {
+  const duel = story.duel;
+  if (!duel || duel.blocked || duel.t < 0.7 || duel.t > 1.5) return;
+  duel.blocked = true;
+  advance();
+}
+function useAlongRay() { // ray has already been aimed
+  if (story.stage === 'talk') return void (story.lineTime > 0.6 && (story.lineTime = 99)); // hurry her along
+  if (story.duel) return block();
+  targets().find(g => withinReach(g.pos) && ray.ray.intersectsSphere(new THREE.Sphere(g.pos, g.radius)))?.use();
+}
+controllers.forEach(c => c.addEventListener('selectstart', () => {
+  if (inMenu || blackout) return;
+  aimFrom(c);
+  useAlongRay();
+}));
+addEventListener('click', e => {
+  if (inMenu || blackout || renderer.xr.isPresenting || e.target !== renderer.domElement) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), eye());
+  useAlongRay();
+});
+
+function updateStory(dt, t) {
+  const vr = renderer.xr.isPresenting;
+  updateTalk(dt, t);
+  // Marker over the next thing to use
+  let goal = targets()[0];
+  const son = family[1];
+  if (story.duel) {
+    const duel = story.duel;
+    duel.t += dt;
+    if (duel.t > 2.2) { duel.t = 0; duel.blocked = false; }
+    spoon.rotation.x = duel.t < 0.8 ? duel.t * 0.9 : duel.t < 1.4 ? 0.72 - (duel.t - 0.8) * 3.6 : -1.44 + (duel.t - 1.4) * 1.8;
+    const strike = !duel.blocked && duel.t >= 0.7 && duel.t <= 1.5;
+    marker.material.color.set(strike ? '#ff3b2f' : '#ffd23f');
+    goal = { pos: new THREE.Vector3(son.root.position.x, 0.75, son.root.position.z) };
+    // In VR you can also block with your hand
+    if (strike && vr && controllers.some(c => new THREE.Vector3().setFromMatrixPosition(c.matrixWorld).distanceTo(goal.pos) < 0.45)) block();
+    if (story.duel && !withinReach(goal.pos)) { story.duel = null; son.busy = false; spoon.visible = false; }
+  } else marker.material.color.set('#ffd23f');
+  marker.visible = !!goal;
+  if (goal) {
+    marker.position.set(goal.pos.x, goal.pos.y + 0.55 + Math.sin(t * 3) * 0.05, goal.pos.z);
+    marker.rotation.y = t * 2;
+  }
+  if (vr) controllers.forEach((c, i) => { // show your pointer when it rests on something usable
+    aimFrom(c);
+    const hit = targets().find(g => withinReach(g.pos) && ray.ray.intersectsSphere(new THREE.Sphere(g.pos, g.radius)));
+    menuLines[i].visible = !!hit;
+    if (hit) menuLines[i].scale.z = ray.ray.origin.distanceTo(hit.pos);
+  });
+  // Task text follows your view
+  const calling = story.stage === 'summon';
+  if (story.active || calling) {
+    story.shown += dt;
+    if (!small && story.shown >= 5) { small = true; write('', calling ? 'Talk to your wife' : progress()); }
+  } else if (story.after > 0) story.after -= dt;
+  hud.visible = story.active || calling || story.after > 0;
+  if (!hud.visible) return;
+  const viewer = eye();
+  viewer.updateMatrixWorld();
+  const away = 1, halfHeight = vr ? 0.45 : Math.tan(THREE.MathUtils.degToRad(viewer.fov / 2)) * away;
+  const halfWidth = vr ? 0.48 : halfHeight * viewer.aspect;
+  const corner = small ? THREE.MathUtils.smoothstep(story.active || calling ? story.shown - 5 : 1, 0, 0.6) : 0;
+  const wide = THREE.MathUtils.lerp(Math.min(0.75, halfWidth * 1.7), Math.min(0.42, halfWidth * 1.05), corner);
+  hud.scale.setScalar(wide);
+  hud.position.set(corner * (-halfWidth + wide / 2 + 0.02), corner * (halfHeight * 0.86 - wide / 12), -away)
+    .applyMatrix4(viewer.matrixWorld);
+  viewer.getWorldQuaternion(hud.quaternion);
+}
+
+// Fade to black, swap into the house, fade back. A black bubble round your head works in VR too.
+const veil = new THREE.Mesh(new THREE.SphereGeometry(0.3, 24, 16),
+  new THREE.MeshBasicMaterial({ color: '#000000', side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false }));
+veil.renderOrder = 999;
+veil.visible = false;
+let blackout = null;
+function startGame() {
+  blackout = { t: 0, swapped: false };
+}
+function updateFade(dt, stage, viewer) {
+  if (!blackout) return;
+  blackout.t += dt;
+  if (!blackout.swapped && blackout.t >= 0.75) {
+    blackout.swapped = true;
+    enterHouse();
+  }
+  veil.material.opacity = THREE.MathUtils.clamp(blackout.t < 0.75 ? blackout.t / 0.7 : 1 - (blackout.t - 1) / 0.9, 0, 1);
+  veil.visible = true;
+  viewer.getWorldPosition(veil.position);
+  stage.add(veil);
+  if (blackout.t > 1.9) {
+    blackout = null;
+    veil.visible = false;
+  }
+}
+// An original medieval-style tune: lute, low drone and, second time through, a recorder
+let music = null;
+function composeMusic() {
+  const rate = audio.sampleRate, beat = 0.27, total = Math.round(96 * beat * rate);
+  const buffer = audio.createBuffer(1, total, rate), data = buffer.getChannelData(0);
+  const hz = note => 440 * 2 ** ((note - 69) / 12);
+  const put = (i, value) => data[i % total] += value; // tails wrap round, so the loop has no seam
+  function lute(note, when, loud) {
+    const string = new Float32Array(Math.round(rate / hz(note)));
+    let soft = 0;
+    for (let i = 0; i < string.length; i++) string[i] = soft += (Math.random() * 2 - 1 - soft) * 0.2; // duller pluck
+    const start = Math.round(when * beat * rate);
+    for (let i = 0; i < rate * 1.6; i++) {
+      const k = i % string.length, next = (k + 1) % string.length;
+      put(start + i, string[k] * loud * 1.3 * Math.min(1, i / (rate * 0.012), (rate * 1.6 - i) / (rate * 0.2)));
+      string[k] = (string[k] + string[next]) * 0.498;
+    }
+  }
+  function recorder(note, when, length, loud) {
+    const start = Math.round(when * beat * rate), samples = Math.round(length * beat * rate);
+    let phase = 0;
+    for (let i = 0; i < samples; i++) {
+      phase += Math.PI * 2 * hz(note) * (1 + 0.004 * Math.sin(i / rate * 31)) / rate;
+      const shape = Math.min(1, i / (rate * 0.14), (samples - i) / (rate * 0.18));
+      put(start + i, (Math.sin(phase) + 0.05 * Math.sin(phase * 2)) * loud * 0.8 * shape);
+    }
+  }
+  const tune = [
+    [[69, 2], [72, 1], [74, 2], [72, 1]], [[69, 2], [67, 1], [65, 2], [64, 1]], [[62, 2], [65, 1], [69, 2], [67, 1]], [[69, 6]],
+    [[74, 2], [76, 1], [77, 2], [76, 1]], [[74, 2], [72, 1], [69, 3]], [[67, 2], [69, 1], [65, 2], [64, 1]], [[62, 6]]
+  ];
+  const roots = [50, 48, 50, 45, 53, 55, 48, 50];
+  for (let bar = 0; bar < 16; bar++) {
+    let when = bar * 6;
+    for (const [note, length] of tune[bar % 8]) {
+      lute(note, when, 0.5);
+      if (bar >= 8) recorder(note, when, length, 0.11);
+      when += length;
+    }
+    const root = roots[bar % 8];
+    for (const [step, add] of [[0, 0], [2, 7], [3, 12], [5, 7]]) lute(root + add, bar * 6 + step, step ? 0.22 : 0.4);
+  }
+  for (let i = 0; i < total; i++) { // drone on D and A, tuned to fit the loop exactly
+    const t = i / rate, seconds = total / rate, fit = f => Math.round(f * seconds) / seconds;
+    data[i] += 0.05 * Math.sin(t * Math.PI * 2 * fit(73.42)) + 0.03 * Math.sin(t * Math.PI * 2 * fit(110));
+  }
+  return buffer;
+}
+function playMusic(on, seconds = on ? 6 : 1) {
+  on = on && settings.music;
+  if (!audio || (!on && !music)) return;
+  if (!music) {
+    const source = audio.createBufferSource();
+    music = audio.createGain();
+    music.gain.value = 0;
+    source.buffer = composeMusic();
+    source.loop = true;
+    const mellow = audio.createBiquadFilter(); // takes the edge off the high notes
+    mellow.type = 'lowpass';
+    mellow.frequency.value = 1500;
+    mellow.Q.value = 0.5;
+    source.connect(mellow).connect(music).connect(audio.destination);
+    source.start();
+  }
+  const now = audio.currentTime;
+  music.gain.cancelScheduledValues(now);
+  music.gain.setValueAtTime(music.gain.value, now);
+  music.gain.linearRampToValueAtTime(on ? 0.24 * settings.volume : 0, now + seconds);
+}
+function enterHouse() {
+  playMusic(true);
+  inMenu = false;
+  scene.add(player);
+  document.body.classList.remove('inmenu');
+  if (story.stage === 'wait' && story.i === 0) { // she is waiting in the kitchen when the day begins
+    wife.root.position.set(HER[0], 0, HER[1]);
+    Object.assign(wife, { busy: true, path: [], hop: null, yaw: -Math.PI / 2 });
+  }
+  if (settings.seated) calibrate();
+}
+// Hang the board straight ahead of wherever you are looking
+function placeBoard() {
+  camera.getWorldPosition(head);
+  camera.getWorldDirection(look);
+  if (renderer.xr.isPresenting) look.setY(0).normalize();
+  board.position.copy(head).addScaledVector(look, 1.5);
+  board.lookAt(head);
+}
+// A soft, low thud, like your own footsteps
+function capture() {
+  if (!audio) return;
+  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
+  tone.frequency.setValueAtTime(115, now);
+  tone.frequency.exponentialRampToValueAtTime(48, now + 0.11);
+  volume.gain.setValueAtTime(0.0001, now);
+  volume.gain.exponentialRampToValueAtTime(0.28, now + 0.008); // gentle start, no click
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+  tone.connect(volume).connect(audio.destination);
+  tone.start(now);
+  tone.stop(now + 0.16);
+}
+addEventListener('click', e => { if (e.target.closest?.('button')) capture(); }); // on-screen buttons
+function press() {
+  if (blackout) return;
+  const hit = ray.intersectObject(board)[0];
+  if (!hit) return;
+  const y = (1 - hit.uv.y) * 704;
+  const button = buttons.find(b => y >= b.y && y <= b.y + 76 && hit.uv.x > 0.1 && hit.uv.x < 0.9);
+  if (!button) return;
+  capture();
+  button.run();
+  save();
+  if (inMenu) drawMenu();
+}
+const menuLines = controllers.map(c => {
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]));
+  line.visible = false;
+  c.add(line);
+  return line;
+});
+function aimFrom(c) {
+  rotation.extractRotation(c.matrixWorld);
+  ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  ray.ray.direction.set(0, 0, -1).applyMatrix4(rotation);
+}
+controllers.forEach(c => c.addEventListener('selectstart', () => {
+  if (!inMenu) return;
+  aimFrom(c);
+  press();
+}));
+addEventListener('click', e => {
+  if (!inMenu || renderer.xr.isPresenting || e.target !== renderer.domElement) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+  press();
+});
+document.getElementById('menuButton').onclick = openMenu;
+// B or Y on a controller brings the menu back
+let menuHeld = false;
+function menuShortcut() {
+  const down = controllers.some(c => c.userData.gamepad?.buttons[5]?.pressed);
+  if (down && !menuHeld && !inMenu) openMenu();
+  menuHeld = down;
+}
+function menuFrame(dt) {
+  if (placeIn > 0 && --placeIn === 0) placeBoard();
+  animateHands(dt);
+  controllers.forEach((c, i) => {
+    menuLines[i].visible = renderer.xr.isPresenting;
+    if (!renderer.xr.isPresenting) return;
+    aimFrom(c);
+    const hit = ray.intersectObject(board)[0];
+    menuLines[i].scale.z = hit ? hit.distance : 2;
+  });
+  updateFade(dt, menuScene, camera);
+  renderer.render(menuScene, camera);
+}
+save();
+openMenu();
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  menuShortcut();
+  if (inMenu) return menuFrame(dt);
+  menuLines.forEach(line => line.visible = false);
+  const vr = renderer.xr.isPresenting;
+  let moveX = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  let moveY = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+  let stick = 0;
+  for (const c of controllers) {
+    const axes = c.userData.gamepad?.axes;
+    if (!vr || !axes) continue;
+    if (c.userData.handedness === 'left') {
+      if (Math.hypot(axes[2], axes[3]) > 0.4) { moveX = axes[2]; moveY = axes[3]; }
+    } else {
+      if (Math.abs(axes[2]) > (settings.turning === 'smooth' ? 0.2 : 0.7)) stick = axes[2];
+    }
+  }
+  if (settings.turning === 'smooth') turn(-stick * 1.8 * dt);
+  else if (stick && !turned && settings.turning !== 'off') turn(-Math.sign(stick) * snapAngle());
+  turned = !!stick;
+  if (!vr && settings.turning !== 'off') camera.rotation.y += ((keys.KeyQ ? 1 : 0) - (keys.KeyE ? 1 : 0) + (settings.turning === 'smooth' ? heldTurn : 0)) * 2 * dt;
+
+  camera.getWorldDirection(look);
+  const yaw = Math.atan2(-look.x, -look.z);
+  const watching = eye() === viewCamera;
+
+  // Head and body hop together, as one
+  camera.getWorldPosition(head);
+  if (walkStick.held) { moveX = walkStick.x; moveY = walkStick.y; }
+  if (!hop && story.stage !== 'talk' && Math.hypot(moveX, moveY) > 0.3) { // you stay put while she talks
+    const v = new THREE.Vector3(moveX, 0, moveY).normalize().applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw).multiplyScalar(HOP_LENGTH);
+    startHop(v.x, v.z);
+  }
+
+  const hopping = !!hop;
+  if (hop) {
+    hop.t = Math.min(hop.t + dt / HOP_TIME, 1);
+    player.position.lerpVectors(hop.from, hop.to, hop.t);
+    if (bounce) player.position.y = Math.sin(hop.t * Math.PI) * HOP_HEIGHT;
+  }
+  camera.getWorldPosition(head);
+
+  // Locked under the head while hopping; a slight lag when you move your head standing still
+  const follow = hopping ? 1 : 1 - Math.exp(-dt * 7);
+  base.x += (head.x - base.x) * follow;
+  base.z += (head.z - base.z) * follow;
+  base.y = player.position.y;
+  if (hop && hop.t === 1) { hop = null; land(); }
+
+  stand += (Math.max(head.y - player.position.y, 0.9) - stand) * Math.min(dt * 2, 1);
+  face.position.copy(head);
+  if (watching) face.rotation.set(0, facing, 0);
+  else camera.getWorldQuaternion(face.quaternion);
+  pawn.position.copy(base);
+  pawn.rotation.set(0, watching ? facing : yaw, 0);
+  body.scale.y = stand - 0.4;
+  belt.position.y = 0.1 + (stand - 0.4) * 0.52;
+  collar.position.y = stand - 0.31;
+  {
+    // Rigid kick: quick swing out, ease back, then one small rock as it settles
+    if (hop && hop.to.distanceTo(hop.from) > 0.01) lastDir.copy(hop.to).sub(hop.from).normalize();
+    settle = Math.min(settle + dt / 0.25, 1);
+    const reach = hop ? Math.min(hop.to.distanceTo(hop.from) / HOP_LENGTH, 1) : 1;
+    const angle = hop ? Math.sin(Math.pow(hop.t, 0.65) * Math.PI) * TILT * reach : -Math.sin(settle * Math.PI * 2) * (1 - settle) * 0.14;
+    const tilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(-lastDir.z, 0, lastDir.x), angle);
+    const pivot = new THREE.Vector3(base.x, base.y + stand - 0.3, base.z);
+    pawn.position.sub(pivot).applyQuaternion(tilt).add(pivot);
+    pawn.quaternion.premultiply(tilt);
+  }
+
+  // Looking down: your body eases back into your chest so you can see yourself
+  collar.scale.set(0.84, 0.4, 0.84);
+  if (eye() === camera) {
+    const down = THREE.MathUtils.smoothstep(-look.y, 0.2, 0.75);
+    pawn.position.x += Math.sin(yaw) * 0.16 * down;
+    pawn.position.z += Math.cos(yaw) * 0.16 * down;
+  }
+
+  // Watching view: off to one side so the kick is easy to see, kept inside the walls
+  const limit = wall / 2 - 0.2, hold = THREE.MathUtils.clamp;
+  const [minX, maxX, minZ, maxZ] = [[-limit, limit, -limit, limit], [-7.25, -4, -1.35, 2.55], [-1.25, 2.45, -6.9, -4]][roomOf(head)];
+  viewCamera.position.set(hold(head.x + Math.sin(yaw + 0.9) * 2.3, minX, maxX), 2.1, hold(head.z + Math.cos(yaw + 0.9) * 2.3, minZ, maxZ));
+  viewCamera.lookAt(head.x, 0.8, head.z);
+  dust.scale.setScalar(0.8 + settle);
+  dust.material.opacity = (1 - settle) * 0.6;
+  const t = clock.elapsedTime;
+  blink(t);
+  mirrorDetail();
+  fireSound(dt);
+  updateFamily(dt, t);
+  animateHands(dt);
+  
+  lantern.intensity = dusk * (12 + Math.sin(t * 11) * 2.5 + Math.sin(t * 23) * 1.5);
+  flames.forEach((f, i) => f.scale.y = 1 + Math.sin(t * 17 + i * 2) * 0.25);
+  updateStory(dt, t);
+  updateLogs(dt, t);
+  updateFire(dt, t);
+  updateFade(dt, scene, eye());
+  renderer.render(scene, eye());
+});
+</script>
+</body>
+</html>
+
+</body></html>
