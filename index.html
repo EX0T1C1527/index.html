@@ -1,4 +1,3 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -20,7 +19,7 @@
   #press button:active { background:#ffd23f; }
   #menuButton { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); padding:10px 20px; border:0; border-radius:8px; background:#fbf1dc; color:#211a14; font:700 16px system-ui,sans-serif; }
   #menuButton { bottom:auto; top:16px; left:auto; right:16px; transform:none; }
-  #vr { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); width:min(320px,85vw); padding:14px; border:0; border-radius:8px; background:#8c2a24; color:#fbf1dc; font:700 20px system-ui,sans-serif; }
+  #vr { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); width:min(320px,85vw); padding:14px; border:0; border-radius:8px; background:#c9c9c9; color:#1c1c1c; font:700 20px system-ui,sans-serif; }
   #vr[hidden] { display:none; }
   .inmenu header, .inmenu .stick, .inmenu #press, .inmenu nav, .inmenu #menuButton { display:none; }
   header { display:none; }
@@ -75,7 +74,7 @@ renderer.xr.setFramebufferScaleFactor(0.8); // fewer pixels to fill, smoother he
 renderer.xr.setFoveation(1); // less detail at the very edges of your view
 document.body.append(renderer.domElement);
 
-const settings = { turning: 'snap30', seated: false, music: true, volume: 0.6 };
+const settings = { turning: 'snap30', seated: false, music: true, volume: 0.6, side: 'left' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('pawnSettings'))); } catch {}
 const vrButton = document.getElementById('vr');
 async function setUpVR() {
@@ -94,14 +93,7 @@ async function setUpVR() {
   };
 }
 setUpVR();
-scene.add(new THREE.HemisphereLight('#9fb0bd', '#2e2b28', 1.2));
-const lantern = new THREE.PointLight('#ffa34d', 18, 12, 1.6);
-lantern.position.set(0, 2.35, 0);
-scene.add(lantern);
-const daylight = new THREE.DirectionalLight('#a9c2d6', 0.9); // one cheap light for all the windows
-daylight.position.set(-3, 2, 0.5);
-scene.add(daylight);
-
+// ---------------- What the start screen needs ----------------
 // Grime: blotches and scratches painted once and shared by every surface
 const grime = document.createElement('canvas');
 grime.width = grime.height = 256;
@@ -126,6 +118,534 @@ const dirt = new THREE.CanvasTexture(grime);
 dirt.colorSpace = THREE.SRGBColorSpace;
 
 const mat = color => new THREE.MeshLambertMaterial({ color, map: dirt });
+const skin = mat('#e8e2d2');
+const pawn = new THREE.Group();
+const viewCamera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 60);
+let watch = true, facing = 0;
+const eye = () => watch && !renderer.xr.isPresenting ? viewCamera : camera;
+const head = new THREE.Vector3(), look = new THREE.Vector3(), keys = {};
+let stand = 1.6;
+// Hand fit in VR: fingers follow where the controller points, palms face each other
+const HAND_PITCH = -0.3; // negative tips the fingers down
+const HAND_FORWARD = 0.01; // how far the palm sits ahead of the controller, toward the fingers
+const HAND_OUT = 0.02; // shift from the palm side toward the back of the hand
+function placeHand(c) {
+  const hand = c.hand.group;
+  hand.quaternion.setFromEuler(new THREE.Euler(HAND_PITCH, 0, c.hand.side * Math.PI / 2))
+    .premultiply(c.quaternion);
+  // The grip position is the middle of your closed fist
+  hand.position.set(0, -HAND_OUT, 0.044 + HAND_FORWARD).applyQuaternion(hand.quaternion).negate().add(c.grip.position);
+  if (c.hand.knife || c.hand.sword) { // cock the wrist around the handle so the blade points ahead of you
+    const pivot = new THREE.Vector3(0, HILT.y, HILT.z), before = pivot.clone().applyQuaternion(hand.quaternion);
+    hand.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(THREE.Object3D.DEFAULT_UP, c.hand.side * GRIP_TILT * c.hand.wrap));
+    hand.position.add(before).sub(pivot.applyQuaternion(hand.quaternion));
+  }
+  if (c.hand.sword) { // turn about the handle, so your fist stays where it is
+    const pivot = new THREE.Vector3(0, HILT.y, HILT.z), before = pivot.clone().applyQuaternion(hand.quaternion);
+    const across = new THREE.Vector3(1, 0, 0).applyQuaternion(c.quaternion);
+    hand.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(across, SWORD_RAISE * c.hand.wrap));
+    hand.position.add(before).sub(pivot.applyQuaternion(hand.quaternion));
+  }
+  hand.visible = c.visible;
+}
+
+// Thumb directions, open and wrapped over a fist (x is mirrored for the right hand)
+function thumbPose(side) {
+  const aim = v => new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), v.normalize());
+  const openRoot = aim(new THREE.Vector3(0.7 * side, -0.05, -0.7));
+  const closedRoot = aim(new THREE.Vector3(0.1 * side, -0.72, -0.69));
+  // The tip only bends one way from the base joint, with no twisting
+  const bend = new THREE.Vector3(-0.65 * side, -0.4, -0.65).normalize().applyQuaternion(closedRoot.clone().invert());
+  return { openRoot, closedRoot, closedTip: aim(bend), openTip: new THREE.Quaternion() };
+}
+
+// Holding a log: each joint bends until its finger rests against the wood
+const HOLD = { r: 0.033, y: -0.049, z: 0.022 };
+const HILT = { r: 0.019, y: -0.033, z: 0.017 };
+const GRIP_TILT = 1.1; // how far your wrist leans the knife forward
+const SWORD_RAISE = 0.7; // tips the sword up and back toward you (radians)
+function wrapAngles(y, z, lengths, radius, from, way, hold = HOLD) {
+  const reach = hold.r + radius * 0.92, angles = [];
+  let angle = from;
+  for (const length of lengths) {
+    const clear = a => {
+      const dy = -Math.sin(a), dz = -Math.cos(a);
+      const t = Math.min(Math.max((hold.y - y) * dy + (hold.z - z) * dz, 0), length);
+      return Math.hypot(y + dy * t - hold.y, z + dz * t - hold.z) >= reach * 0.8; // soft flesh gives a little
+    };
+    const touching = a => Math.hypot(y - Math.sin(a) * length - hold.y, z - Math.cos(a) * length - hold.z) <= reach;
+    let turned = 0;
+    while (turned < 1.75 && !(turned > 0.2 && touching(angle)) && clear(angle + way * 0.02)) { angle += way * 0.02; turned += 0.02; }
+    angles.push(angle);
+    y -= Math.sin(angle) * length;
+    z -= Math.cos(angle) * length;
+  }
+  return angles;
+}
+
+// Hands: rounded palm, four three-joint fingers and a two-joint thumb. side is +1 left, -1 right.
+function makeHand(side) {
+  const group = new THREE.Group();
+  function shape(geometry, x, y, z) {
+    const m = new THREE.Mesh(geometry, skin);
+    m.position.set(x, y, z);
+    group.add(m);
+    return m;
+  }
+  function digit(x, y, z, lengths, radius) {
+    const joints = [];
+    let parent = group;
+    lengths.forEach((length, i) => {
+      const joint = new THREE.Group(), r = radius * (1 - i * 0.09);
+      joint.rotation.order = 'YXZ';
+      if (i === 0) joint.position.set(x, y, z);
+      else joint.position.z = -lengths[i - 1];
+      const bone = new THREE.Mesh(new THREE.CapsuleGeometry(r, length, 6, 14).rotateX(Math.PI / 2), skin);
+      bone.position.z = -length / 2;
+      joint.add(bone);
+      parent.add(joint);
+      parent = joint;
+      joints.push(joint);
+    });
+    return joints;
+  }
+  shape(new RoundedBoxGeometry(0.084, 0.03, 0.088, 5, 0.014), 0, 0, 0.044);
+  // index, middle, ring, little: position across the palm, size, spread when open
+  const fingers = [[0.03, 0.95, 0.2], [0.01, 1.05, 0.06], [-0.01, 0.98, -0.09], [-0.029, 0.8, -0.27]]
+    .map(([x, size, spread]) => {
+      const lengths = [0.031 * size, 0.023 * size, 0.018 * size], radius = 0.0105 * (0.6 + size * 0.4);
+      const [a, b, c] = wrapAngles(0, 0.004, lengths, radius, 0, 1);
+      const [d, e, f] = wrapAngles(0, 0.004, lengths, radius, 0, 1, HILT);
+      return { spread, wrapped: [a, b - a, c - b], hilt: [d, e - d, f - e], joints: digit(x * side, 0, 0.004, lengths, radius) };
+    });
+  const thumb = digit(0.034 * side, -0.006, 0.062, [0.04, 0.028], 0.0125);
+  // The thumb closes round the other side of the log
+  const [first, second] = wrapAngles(-0.006, 0.062, [0.04, 0.028], 0.0125, 2.6, -1).map(a =>
+    new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -Math.sin(a), -Math.cos(a))));
+  const holdThumb = { root: first, tip: first.clone().invert().multiply(second) };
+  const [third, fourth] = wrapAngles(-0.006, 0.062, [0.04, 0.028], 0.0125, 2.6, -1, HILT).map(a =>
+    new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -Math.sin(a), -Math.cos(a))));
+  const hiltThumb = { root: third, tip: third.clone().invert().multiply(fourth) };
+  return { group, side, fingers, thumb, thumbShape: thumbPose(side), holdThumb, hiltThumb, knife: false, log: null, wrap: 0, curl: [0, 0, 0], speed: [0, 0, 0] };
+}
+
+// On a flat screen the pawn holds its own hands, worked by three hold buttons
+const held = [false, false, false]; // trigger, grip, face buttons
+document.querySelectorAll('#press button').forEach((button, i) => {
+  button.onpointerdown = e => { button.setPointerCapture(e.pointerId); held[i] = true; };
+  button.onpointerup = button.onpointercancel = () => held[i] = false;
+});
+const flatHands = [1, -1].map(thumbSide => {
+  const hand = makeHand(thumbSide);
+  hand.group.scale.setScalar(1.8);
+  hand.group.rotation.set(-0.6, 0, thumbSide * Math.PI / 2); // palms in, thumbs up
+  pawn.add(hand.group);
+  return hand;
+});
+
+function pose(hand, wanted, dt) {
+  if (hand.clasp) wanted = [0.55, 0.62, 0.4]; // closed round another hand
+  if (hand.food) wanted = [0.15, 0.15, 0.4]; // fingers rest over the bread
+  // A critically damped spring eases in and eases out, without overshooting
+  const stiffness = 14;
+  hand.curl.forEach((value, i) => {
+    hand.speed[i] += (stiffness * stiffness * (wanted[i] - value) - 2 * stiffness * hand.speed[i]) * dt;
+    hand.curl[i] = value + hand.speed[i] * dt;
+  });
+  const [trigger, grip, face] = hand.curl;
+  hand.fingers.forEach((f, i) => {
+    const amount = i === 0 ? trigger : grip, [a, b, c] = f.joints;
+    a.rotation.y = -hand.side * f.spread * (1 - amount); // spread when open, together in a fist
+    a.rotation.x = -0.05 - amount * 1.45;
+    b.rotation.x = -0.08 - amount * 1.65;
+    c.rotation.x = -0.05 - amount * 1.1;
+  });
+  // The thumb also wraps over a closed fist
+  const t = Math.max(face, Math.min(trigger, grip) * 0.9);
+  const [root, tip] = hand.thumb, p = hand.thumbShape, k = THREE.MathUtils.clamp(t, 0, 1);
+  root.quaternion.slerpQuaternions(p.openRoot, p.closedRoot, k);
+  tip.quaternion.slerpQuaternions(p.openTip, p.closedTip, k);
+  // With a log in the hand, the fingers settle around it
+  hand.wrap += ((hand.log || hand.knife || hand.sword || hand.latch ? 1 : 0) - hand.wrap) * Math.min(dt * 16, 1);
+  const w = hand.wrap;
+  if (w < 0.001) return;
+  for (const f of hand.fingers) {
+    const to = hand.knife || hand.sword || hand.latch ? f.hilt : f.wrapped;
+    f.joints.forEach((joint, i) => joint.rotation.x += (-to[i] - joint.rotation.x) * w);
+    f.joints[0].rotation.y *= 1 - w;
+  }
+  const around = hand.knife || hand.sword || hand.latch ? hand.hiltThumb : hand.holdThumb;
+  root.quaternion.slerp(around.root, w);
+  tip.quaternion.slerp(around.tip, w);
+}
+
+function animateHands(dt) {
+  flatHands.forEach((hand, i) => {
+    hand.group.visible = !renderer.xr.isPresenting;
+    hand.group.scale.setScalar(1.8);
+    hand.group.rotation.set(-0.6, 0, hand.side * Math.PI / 2);
+    if (hand.sword || hand.food) hand.group.scale.setScalar(1.1);
+    if (hand.log || hand.sword || hand.food) hand.group.position.set(i ? 0.24 : -0.24, stand - 0.42, -0.45); // held up where you can see it
+    else hand.group.position.set(i ? 0.38 : -0.38, stand - 0.6, -0.1);
+    pose(hand, held.map(Number), dt);
+  });
+  for (const c of controllers) {
+    const buttons = c.userData.gamepad?.buttons;
+    if (!c.hand || !buttons) continue;
+    placeHand(c);
+    // 3 is the stick click; 4 and 5 are A/B or X/Y
+    const thumbDown = buttons[3]?.pressed || buttons[4]?.touched || buttons[4]?.pressed || buttons[5]?.touched || buttons[5]?.pressed;
+    pose(c.hand, [buttons[0]?.value || 0, buttons[1]?.value || 0, thumbDown ? 1 : 0], dt);
+  }
+}
+
+const ray = new THREE.Raycaster();
+const rotation = new THREE.Matrix4();
+const ground = new THREE.Plane(THREE.Object3D.DEFAULT_UP, 0);
+const controllers = [0, 1].map(i => {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', e => {
+    c.userData = e.data;
+    const side = e.data.handedness === 'left' ? 1 : -1;
+    if (c.hand?.log) reset(c.hand.log);
+    if (c.hand?.knife) putBack();
+    if (c.hand?.sword) sheathe();
+    if (c.hand?.food) letGo(c.hand.food);
+    c.hand?.group.removeFromParent();
+    c.hand = makeHand(side);
+    rig.add(c.hand.group);
+  });
+  
+  
+  rig.add(c);
+  const grip = renderer.xr.getControllerGrip(i); // where your palm actually is
+  rig.add(grip);
+  c.grip = grip;
+  return c;
+});
+
+// Turn around your own head, not the centre of the room
+function turn(angle) {
+  camera.getWorldPosition(head);
+  player.position.sub(head).applyAxisAngle(THREE.Object3D.DEFAULT_UP, angle).add(head);
+  player.rotation.y += angle;
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  viewCamera.aspect = camera.aspect;
+  viewCamera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let heldTurn = 0;
+const snapAngle = () => settings.turning === 'snap45' ? Math.PI / 4 : Math.PI / 6;
+for (const [id, way] of [['left', 1], ['right', -1]]) {
+  const button = document.getElementById(id);
+  button.onclick = () => { if (settings.turning.startsWith('snap')) camera.rotation.y += way * snapAngle(); };
+  button.onpointerdown = () => heldTurn = way;
+  button.onpointerup = button.onpointerleave = button.onpointercancel = () => heldTurn = 0;
+}
+
+// Landing: a low thud and a puff of dust
+let settle = 1, audio;
+const lastDir = new THREE.Vector3(0, 0, -1);
+const dust = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 32), new THREE.MeshBasicMaterial({ color: '#8d8371', transparent: true, opacity: 0, depthWrite: false }));
+dust.rotation.x = -Math.PI / 2;
+const wake = () => { audio ||= new AudioContext(); audio.resume(); };
+let master = null; // every sound passes through here, except the knock in the night
+function out() {
+  if (!master) { master = audio.createGain(); master.connect(audio.destination); }
+  return master;
+}
+addEventListener('pointerdown', wake);
+addEventListener('keydown', wake);
+controllers.forEach(c => c.addEventListener('selectstart', wake));
+function land() {
+  settle = 0;
+  dust.position.set(base.x, 0.015, base.z);
+  if (!audio) return;
+  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
+  tone.frequency.setValueAtTime(130, now);
+  tone.frequency.exponentialRampToValueAtTime(45, now + 0.12);
+  volume.gain.setValueAtTime(0.35, now);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+  tone.connect(volume).connect(out());
+  tone.start(now);
+  tone.stop(now + 0.17);
+}
+
+let ember = 0; // 1 once the fire has burned down overnight
+let fire = null, blaze = 0; // blaze: 0 is a dying fire, 3 is roaring
+let music = null;
+let buildHouse = null;
+let wakeUp = null; // sets you upright again if the menu is opened in bed
+// Fade to black, swap into the house, fade back. A black bubble round your head works in VR too.
+const veil = new THREE.Mesh(new THREE.SphereGeometry(0.3, 24, 16),
+  new THREE.MeshBasicMaterial({ color: '#000000', side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false }));
+veil.renderOrder = 999;
+veil.visible = false;
+let blackout = null;
+const SKIP_BUTTON = false; // testing only: jumps past the chores to bedtime
+let skipping = false;
+function startGame() {
+  blackout = { t: 0, swapped: false, run: buildHouse }; // nothing to run once it is built
+}
+function updateFade(dt, stage, viewer) {
+  if (!blackout) return;
+  blackout.t += dt;
+  if (!blackout.swapped && blackout.t >= 0.75) {
+    blackout.swapped = true;
+    (blackout.run || enterHouse)();
+  }
+  veil.material.opacity = THREE.MathUtils.clamp(blackout.t < 0.75 ? blackout.t / 0.7 : 1 - (blackout.t - 1) / 0.9, 0, 1);
+  veil.visible = true;
+  viewer.getWorldPosition(veil.position);
+  stage.add(veil);
+  if (blackout.t > 1.9) {
+    blackout = null;
+    veil.visible = false;
+  }
+}
+const menuScene = new THREE.Scene();
+menuScene.background = new THREE.Color('#000000');
+menuScene.add(new THREE.HemisphereLight('#ffffff', '#554433', 2));
+const sign = document.createElement('canvas');
+sign.width = 640;
+sign.height = 704;
+const signTexture = new THREE.CanvasTexture(sign);
+signTexture.colorSpace = THREE.SRGBColorSpace;
+const board = new THREE.Mesh(new THREE.PlaneGeometry(1, 1.1), new THREE.MeshBasicMaterial({ map: signTexture }));
+menuScene.add(board);
+
+const TURNS = { snap30: 'Angled 30°', snap45: 'Angled 45°', smooth: 'Smooth', off: 'Off' };
+let inMenu = true, page = 'main', buttons = [], placeIn = 1, note = '';
+const IDLE = 0.34, FALLEN = Math.PI / 2; // how far a pawn leans to the right
+let tilts = [], falling = null, pointed = null; // pointed: where the mouse is on the menu, in the window
+function drawPawn(c, x, y, angle) { // x, y is the middle of its foot
+  c.save();
+  c.translate(x + 22, y); // it tips on the right edge of its base
+  c.rotate(angle);
+  c.translate(-22, 0);
+  c.fillStyle = '#e8e2d2';
+  c.strokeStyle = '#3b3b40';
+  c.lineWidth = 3;
+  const shape = draw => { c.beginPath(); draw(); c.closePath(); c.fill(); c.stroke(); };
+  shape(() => { c.moveTo(-22, 0); c.lineTo(22, 0); c.lineTo(20, -10); c.lineTo(-20, -10); });
+  shape(() => { c.moveTo(-15, -10); c.quadraticCurveTo(-6, -22, -7, -40); c.lineTo(7, -40); c.quadraticCurveTo(6, -22, 15, -10); });
+  shape(() => c.rect(-13, -46, 26, 7));
+  shape(() => c.arc(0, -58, 13, 0, Math.PI * 2));
+  c.fillStyle = 'rgba(60,45,30,0.28)'; // the same grain as your character
+  for (let i = 0; i < 45; i++) c.fillRect((i * 17 % 23) - 11, -((i * 29 % 61) + 4), 2, 2);
+  c.restore();
+}
+function calibrate() {
+  if (!renderer.xr.isPresenting) return false;
+  rig.position.y = 1.6 - camera.position.y; // your eyes now sit at standing height
+  return true;
+}
+function save() {
+  for (const id of ['left', 'right']) document.getElementById(id).style.visibility = settings.turning === 'off' ? 'hidden' : 'visible';
+  try { localStorage.setItem('pawnSettings', JSON.stringify(settings)); } catch {}
+}
+function drawMenu() {
+  buttons = page === 'main' ? [
+    { label: 'Start game', y: 330, run: startGame },
+    { label: 'Settings', y: 450, run: () => { page = 'settings'; } },
+    ...(SKIP_BUTTON ? [{ label: 'Skip tasks', y: 570, run: () => { skipping = true; startGame(); } }] : [])
+  ] : [
+    { label: `Turning: ${TURNS[settings.turning]}`, y: 105, run: () => {
+      const modes = Object.keys(TURNS);
+      settings.turning = modes[(modes.indexOf(settings.turning) + 1) % modes.length];
+    } },
+    { label: `Posture: ${settings.seated ? 'Seated' : 'Standing'}`, y: 185, run: () => {
+      settings.seated = !settings.seated;
+      if (!settings.seated) rig.position.y = 0;
+      else calibrate();
+      note = '';
+    } },
+    { label: 'Calibrate height', y: 265, run: () => { note = calibrate() ? 'Height set.' : 'Height calibration works in VR.'; } },
+    { label: `Music: ${settings.music ? 'On' : 'Off'}`, y: 345, run: () => {
+      settings.music = !settings.music;
+      playMusic(true, 0.5); // a preview while you choose
+    } },
+    { label: `Music volume: ${Math.round(settings.volume * 100)}%`, y: 425, run: () => {
+      settings.volume = settings.volume >= 1 ? 0.2 : Math.round((settings.volume + 0.2) * 10) / 10;
+      playMusic(true, 0.3);
+    } },
+    { label: `Sword hip: ${settings.side === 'right' ? 'Right' : 'Left'}`, y: 505, run: () => {
+      settings.side = settings.side === 'right' ? 'left' : 'right';
+    } },
+    { label: 'Back', y: 590, run: () => { page = 'main'; note = ''; playMusic(false); } }
+  ];
+  paintMenu();
+}
+function paintMenu() {
+  const c = sign.getContext('2d');
+  c.fillStyle = '#000000';
+  c.fillRect(0, 0, 640, 704);
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillStyle = '#e8dfc4';
+  if (page === 'main') {
+    c.font = 'bold 76px Georgia';
+    c.fillText('A Pawn’s', 320, 100);
+    c.fillText('Journey', 320, 188);
+    c.fillStyle = '#9a9a9a';
+    c.fillRect(200, 248, 240, 6);
+  } else {
+    c.font = 'bold 56px Georgia';
+    c.fillText('Settings', 320, 70);
+  }
+  buttons.forEach((b, i) => {
+    c.fillStyle = b.label === 'Start game' ? '#c9c9c9' : '#2e241b';
+    c.fillRect(118, b.y, 400, 76);
+    c.fillStyle = b.label === 'Start game' ? '#1c1c1c' : '#fbf1dc';
+    c.font = 'bold 36px Georgia';
+    c.fillText(b.label, 318, b.y + 40);
+    drawPawn(c, 545, b.y + 72, tilts[i] ?? IDLE);
+  });
+  c.font = '28px Georgia';
+  c.fillStyle = '#c9b98f';
+  c.fillText(note, 320, 688);
+  signTexture.needsUpdate = true;
+}
+function openMenu() {
+  wakeUp?.();
+  playMusic(false);
+  blackout = null;
+  veil.visible = false;
+  inMenu = true;
+  page = 'main';
+  note = '';
+  tilts = [];
+  falling = pointed = null;
+  heldTurn = 0;
+  placeIn = renderer.xr.isPresenting ? 12 : 1; // give the headset a moment to find you
+  menuScene.add(player);
+  document.body.classList.add('inmenu');
+  if (fire) fire.gain.value = 0;
+  drawMenu();
+}
+// Which button the ray is on, or -1
+function buttonUnderRay() {
+  const hit = ray.intersectObject(board)[0];
+  if (!hit) return -1;
+  const x = hit.uv.x * 640, y = (1 - hit.uv.y) * 704;
+  return buttons.findIndex(b => y >= b.y && y <= b.y + 76 && x > 110 && x < 635);
+}
+function press() {
+  if (blackout || falling) return;
+  const i = buttonUnderRay();
+  if (i < 0) return;
+  capture();
+  falling = { i, t: 0, done: false }; // the pawn goes over first
+}
+// Pawns stand up straight under your pointer, lean otherwise, and topple when picked
+function updateMenu(dt, aimed) {
+  let changed = false;
+  buttons.forEach((b, i) => {
+    const from = tilts[i] ?? IDLE;
+    let to;
+    if (falling?.i === i) to = IDLE + (FALLEN - IDLE) * Math.min(falling.t / 0.32, 1) ** 2;
+    else {
+      to = from + ((aimed.has(i) ? 0 : IDLE) - from) * Math.min(dt * 14, 1);
+      if (Math.abs(to - (aimed.has(i) ? 0 : IDLE)) < 0.004) to = aimed.has(i) ? 0 : IDLE;
+    }
+    if (to !== from) changed = true;
+    tilts[i] = to;
+  });
+  if (falling) {
+    const was = falling.t;
+    falling.t += dt;
+    if (was < 0.32 && falling.t >= 0.32) thud(170, 0.09, 0.3); // it hits the board
+    if (!falling.done && falling.t >= 0.5) {
+      falling.done = true;
+      const before = page;
+      buttons[falling.i].run();
+      save();
+      if (page !== before) { tilts = []; falling = null; drawMenu(); }
+      else if (!blackout) { falling = null; drawMenu(); } // same page: it gets back up
+      return; // starting the game: it stays down while the screen fades
+    }
+  }
+  if (changed) paintMenu();
+}
+const menuLines = controllers.map(c => {
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]));
+  line.visible = false;
+  c.add(line);
+  return line;
+});
+function aimFrom(c) {
+  rotation.extractRotation(c.matrixWorld);
+  ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  ray.ray.direction.set(0, 0, -1).applyMatrix4(rotation);
+}
+controllers.forEach(c => c.addEventListener('selectstart', () => {
+  if (!inMenu) return;
+  aimFrom(c);
+  press();
+}));
+addEventListener('click', e => {
+  if (!inMenu || renderer.xr.isPresenting || e.target !== renderer.domElement) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+  press();
+});
+addEventListener('pointermove', e => {
+  pointed = e.target === renderer.domElement ? new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2) : null;
+});
+document.getElementById('menuButton').onclick = openMenu;
+// B or Y on a controller brings the menu back
+let menuHeld = false;
+function menuShortcut() {
+  const down = controllers.some(c => c.userData.gamepad?.buttons[5]?.pressed);
+  if (down && !menuHeld && !inMenu) openMenu();
+  menuHeld = down;
+}
+function menuFrame(dt) {
+  if (placeIn > 0 && --placeIn === 0) placeBoard();
+  animateHands(dt);
+  const aimed = new Set();
+  controllers.forEach((c, i) => {
+    menuLines[i].visible = renderer.xr.isPresenting;
+    if (!renderer.xr.isPresenting) return;
+    aimFrom(c);
+    const hit = ray.intersectObject(board)[0];
+    menuLines[i].scale.z = hit ? hit.distance : 2;
+    aimed.add(buttonUnderRay());
+  });
+  if (!renderer.xr.isPresenting && pointed) {
+    ray.setFromCamera(pointed, camera);
+    aimed.add(buttonUnderRay());
+  }
+  updateMenu(dt, aimed);
+  updateFade(dt, menuScene, camera);
+  renderer.render(menuScene, camera);
+}
+// Until you press Start, the start screen is all there is: the house is built behind the fade
+save();
+openMenu();
+const clock = new THREE.Clock();
+await new Promise(build => {
+  buildHouse = build;
+  renderer.setAnimationLoop(() => {
+    menuShortcut();
+    menuFrame(Math.min(clock.getDelta(), 0.05));
+  });
+});
+
+// ---------------- The house. Nothing below runs until then. ----------------
+const skylight = new THREE.HemisphereLight('#9fb0bd', '#2e2b28', 1.2);
+scene.add(skylight);
+const lantern = new THREE.PointLight('#ffa34d', 18, 12, 1.6);
+lantern.position.set(0, 2.35, 0);
+scene.add(lantern);
+const daylight = new THREE.DirectionalLight('#a9c2d6', 0.9); // one cheap light for all the windows
+daylight.position.set(-3, 2, 0.5);
+scene.add(daylight);
+
 function box(w, h, d, color, x, y, z) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
   m.position.set(x, y, z);
@@ -138,6 +658,7 @@ for (let c = 0; c < 6; c++) for (let r = 0; r < 6; r++)
   box(SQUARE - 0.02, 0.1, SQUARE - 0.02, (c + r) % 2 ? '#736a5c' : '#c4b89e', at(c), -0.05, at(r));
 const wall = 6 * SQUARE;
 box(wall + 0.5, 0.1, wall + 0.5, '#2a241d', 0, -0.08, 0); // solid base so nothing shows between tiles
+const outdoors = []; // everything seen through the windows, to darken after sundown
 // Old leaded glass: a faint tint, diamond lead strips, grime and two glints
 const pane = document.createElement('canvas');
 pane.width = 512;
@@ -163,6 +684,7 @@ for (let i = 0; i < 260; i++) {
 const paneTexture = new THREE.CanvasTexture(pane);
 paneTexture.colorSpace = THREE.SRGBColorSpace;
 const glass = new THREE.MeshBasicMaterial({ map: paneTexture, transparent: true, depthWrite: false });
+outdoors.push({ material: glass, day: glass.color.clone(), night: 0.06 });
 
 // Thick walls with real openings. Local x runs along the wall, local +z points into the room.
 function wallAt(turnY, color, holes = [], door = null) {
@@ -177,6 +699,16 @@ function wallAt(turnY, color, holes = [], door = null) {
   };
   const stone = mat(color), timber = mat('#2c2017');
   const slab = (from, to, bottom, top) => add(to - from, top - bottom, 0.3, stone, (from + to) / 2, (bottom + top) / 2, -0.1);
+  if (turnY === Math.PI) { // the front wall: leave a way out where the front door hangs
+    const a = -1.18, b = -0.02, whole = slab;
+    const around = (from, to, bottom, top) => {
+      if (from > a || to < b || bottom >= 2.14) return whole(from, to, bottom, top);
+      whole(from, a, bottom, top);
+      whole(b, to, bottom, top);
+      if (top > 2.14) whole(a, b, 2.14, top);
+    };
+    return windows(around);
+  }
   if (door !== null) {
     slab(-wall / 2, door - 0.65, 0, 2.8);
     slab(door + 0.65, wall / 2, 0, 2.8);
@@ -186,27 +718,30 @@ function wallAt(turnY, color, holes = [], door = null) {
     return;
   }
   if (!holes.length) return slab(-wall / 2, wall / 2, 0, 2.8);
+  windows(slab);
+  function windows(slab) {
   slab(-wall / 2, wall / 2, 0, 1.15);
   slab(-wall / 2, wall / 2, 2.05, 2.8);
   let edge = -wall / 2;
-  for (const u of [...holes].sort((a, b) => a - b)) {
-    slab(edge, u - 0.6, 1.15, 2.05);
-    edge = u + 0.6;
+  for (const [u, half] of holes.map(h => Array.isArray(h) ? h : [h, 0.6]).sort((a, b) => a[0] - b[0])) {
+    slab(edge, u - half, 1.15, 2.05);
+    edge = u + half;
     // Deep timber lining, crossbars set back in the opening, stone sill and lintel
-    for (const dx of [-0.57, 0.57]) add(0.08, 0.9, 0.38, timber, u + dx, 1.6, -0.07);
-    add(1.2, 0.08, 0.38, timber, u, 2.03, -0.07);
+    for (const dx of [-half + 0.03, half - 0.03]) add(0.08, 0.9, 0.38, timber, u + dx, 1.6, -0.07);
+    add(half * 2, 0.08, 0.38, timber, u, 2.03, -0.07);
     add(0.06, 0.9, 0.06, timber, u, 1.6, -0.14);
-    add(1.2, 0.06, 0.06, timber, u, 1.6, -0.14);
-    const sheetOfGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.08, 0.86), glass);
+    add(half * 2, 0.06, 0.06, timber, u, 1.6, -0.14);
+    const sheetOfGlass = new THREE.Mesh(new THREE.PlaneGeometry(half * 2 - 0.12, 0.86), glass);
     sheetOfGlass.position.set(u, 1.6, -0.1);
     side.add(sheetOfGlass);
-    add(1.42, 0.1, 0.5, stone, u, 1.14, -0.02);
-    add(1.4, 0.16, 0.14, stone, u, 2.13, 0.1);
+    add(half * 2 + 0.22, 0.1, 0.5, stone, u, 1.14, -0.02);
+    add(half * 2 + 0.2, 0.16, 0.14, stone, u, 2.13, 0.1);
   }
   slab(edge, wall / 2, 1.15, 2.05);
+  }
 }
 wallAt(0, '#6b675c', [], at(3));
-wallAt(Math.PI, '#6b675c', [0.65, -2.3]);
+wallAt(Math.PI, '#6b675c', [[0.77, 0.34], -2.3]); // [centre, half width]
 wallAt(Math.PI / 2, '#565248', [], -0.6);
 wallAt(-Math.PI / 2, '#565248');
 
@@ -240,7 +775,11 @@ const sky = new THREE.Mesh(new THREE.CylinderGeometry(20, 20, 18, 40, 1, true),
 sky.position.y = 4;
 scene.add(sky);
 // Neighbouring houses, packed close across a narrow alley
-const grimy = color => new THREE.MeshBasicMaterial({ color, map: dirt, fog: false });
+const grimy = color => {
+  const material = new THREE.MeshBasicMaterial({ color, map: dirt, fog: false });
+  outdoors.push({ material, day: material.color.clone(), night: color === '#c98f45' ? 0.22 : 0.018 }); // a few windows stay lit
+  return material;
+};
 function street(turnY, out = wall / 2 + 2.1) {
   const row = new THREE.Group();
   row.rotation.y = turnY;
@@ -282,17 +821,20 @@ street(Math.PI);
 street(Math.PI / 2, 9.8);
 const terrain = new THREE.Mesh(new THREE.RingGeometry(5.2, 20, 48), new THREE.MeshBasicMaterial({ color: '#2b302f', fog: false }));
 terrain.rotation.x = -Math.PI / 2;
+outdoors.push({ material: terrain.material, day: terrain.material.color.clone(), night: 0.025 },
+  { material: sky.material, day: sky.material.color.clone(), night: 0.008 });
 terrain.position.y = -0.1;
 scene.add(terrain);
 
 
-// Heavy plank door facing the mirror. It doesn't open yet.
+// Front door frame, facing the mirror, and the cobbled alley outside
 const doorX = at(3), doorZ = wall / 2 - 0.08;
-box(1.24, 2.22, 0.05, '#1f150e', doorX, 1.11, doorZ + 0.015); // frame
-for (let i = 0; i < 5; i++) box(0.205, 2.1, 0.07, i % 2 ? '#4a2f1d' : '#3d2618', doorX - 0.42 + i * 0.21, 1.05, doorZ - 0.01);
-for (const y of [0.4, 1.65]) box(1.05, 0.09, 0.03, '#2b2825', doorX, y, doorZ - 0.055); // iron bands
-box(0.07, 0.18, 0.02, '#2b2825', doorX - 0.36, 1.05, doorZ - 0.055);
-box(0.05, 0.05, 0.07, '#8a7443', doorX - 0.36, 1.07, doorZ - 0.085); // handle
+for (const side of [-1, 1]) box(0.1, 2.14, 0.4, '#2c2017', doorX + side * 0.6, 1.07, wall / 2 + 0.07);
+box(1.34, 0.12, 0.42, '#2c2017', doorX, 2.19, wall / 2 + 0.07);
+box(9, 0.1, 2.2, '#3f3c36', 0, -0.055, wall / 2 + 1.2);
+const PEGS = { x: -0.18, y: 1.27, z: wall / 2 - 0.13 }; // where the sword hangs for the night
+box(0.2, 0.2, 0.06, '#35241a', PEGS.x, PEGS.y, wall / 2 - 0.06);
+for (const dx of [-0.05, 0.05]) box(0.026, 0.03, 0.14, '#4a2f1d', PEGS.x + dx, PEGS.y - 0.012, wall / 2 - 0.14);
 for (let i = 0; i < 40; i++) {
   const size = 0.04 + Math.random() * 0.12;
   const edge = (Math.random() < 0.5 ? -1 : 1) * (wall / 2 - 0.2);
@@ -547,8 +1089,8 @@ for (let i = 0; i < 4; i++) {
 box(1.3, 0.08, 0.8, wood, -5.7, 0.74, 0.9);
 for (const dx of [-0.55, 0.55]) for (const dz of [-0.3, 0.3]) post(-5.7 + dx, 0.9 + dz, 0.7);
 for (const [x, z] of [[-5.45, 0.7], [-5.3, 1.1]]) lathe([[0, 0], [0.05, 0], [0.1, 0.06], [0.085, 0.06], [0, 0.02]], '#8b8373', x, 0.78, z);
-box(0.04, 0.13, 0.04, bone, -5.7, 0.845, 1.1);
-flames.push(fixture(new THREE.ConeGeometry(0.022, 0.07, 8), new THREE.MeshBasicMaterial({ color: '#ffc04d' }), -5.7, 0.945, 1.1));
+box(0.04, 0.13, 0.04, bone, -5.2, 0.845, 0.85);
+flames.push(fixture(new THREE.ConeGeometry(0.022, 0.07, 8), new THREE.MeshBasicMaterial({ color: '#ffc04d' }), -5.2, 0.945, 0.85));
 // Shelf of jars
 box(1.8, 0.05, 0.26, wood, -5.5, 1.45, 2.56);
 for (let i = 0; i < 8; i++)
@@ -579,7 +1121,6 @@ scene.add(roof);
 for (const [x, blanket] of [[-1.02, '#27415f'], [2.22, '#8c3b4a']]) {
   box(0.72, 0.16, 1.45, wood, x, 0.22, -6.3);
   box(0.66, 0.12, 1.38, bone, x, 0.36, -6.3);
-  box(0.7, 0.06, 0.95, blanket, x, 0.43, -6.07);
   box(0.46, 0.09, 0.28, '#ded3b8', x, 0.46, -6.8);
   box(0.74, 0.55, 0.07, dark, x, 0.5, -7.0);
   for (const dx of [-0.34, 0.34]) for (const dz of [-0.7, 0.72]) post(x + dx, -6.3 + dz, dz < 0 ? 0.9 : 0.6);
@@ -670,8 +1211,6 @@ poster.rotation.z = -0.02; // hung a little crooked
 scene.add(poster);
 
 // The pawn. Its head is see-through from inside, so it never blocks your view.
-const pawn = new THREE.Group();
-const skin = mat('#e8e2d2');
 const iron = mat('#ece6d6');
 function part(geometry, material, y, parent = pawn) {
   const m = new THREE.Mesh(geometry, material);
@@ -682,8 +1221,12 @@ function part(geometry, material, y, parent = pawn) {
 // Classic chess pawn outline, battered and bound in iron
 const outline = [[0.01,0],[0.3,0],[0.31,0.08],[0.2,0.16],[0.13,0.45],[0.1,0.78],[0.08,1]].map(([r, y]) => new THREE.Vector2(r, y));
 const body = part(new THREE.LatheGeometry(outline, 24), skin, 0.1);
-part(new THREE.CylinderGeometry(0.34, 0.36, 0.1, 24), skin, 0.05);
-for (const y of [0.1, 0.2]) part(new THREE.TorusGeometry(y === 0.1 ? 0.33 : 0.29, 0.025, 8, 24), iron, y).rotation.x = Math.PI / 2;
+const foot = [part(new THREE.CylinderGeometry(0.34, 0.36, 0.1, 24), skin, 0.05)]; // the flat base you stand on
+for (const y of [0.1, 0.2]) {
+  const hoop = part(new THREE.TorusGeometry(y === 0.1 ? 0.33 : 0.29, 0.025, 8, 24), iron, y);
+  hoop.rotation.x = Math.PI / 2;
+  foot.push(hoop);
+}
 
 const collar = part(new THREE.CylinderGeometry(0.125, 0.135, 0.045, 24), mat('#ece6d6'), 1.4);
 const face = new THREE.Group();
@@ -714,16 +1257,13 @@ scene.add(face); // the head floats free of the body
 
 player.position.set(at(2), 0, at(4));
 
-const viewCamera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.05, 60);
-let watch = true, facing = 0;
-const eye = () => watch && !renderer.xr.isPresenting ? viewCamera : camera;
 document.getElementById('view').onclick = () => watch = !watch;
 let hop = null, goal = null, bounce = true, turned = false;
-const head = new THREE.Vector3(), look = new THREE.Vector3(), keys = {};
 const base = player.position.clone(); // where the body stands
-let stand = 1.6;
 function startHop(dx, dz) {
   camera.getWorldPosition(head);
+  const fit = [1, 0.7, 0.45, 0.2].find(k => free(head.x + dx * k, head.z + dz * k));
+  if (fit) dx *= fit, dz *= fit;
   if (!free(head.x + dx, head.z)) dx = 0;
   if (!free(head.x + dx, head.z + dz)) dz = 0;
   if (Math.hypot(dx, dz) < 0.02) return;
@@ -734,222 +1274,7 @@ function startHop(dx, dz) {
 addEventListener('keydown', e => keys[e.code] = true);
 addEventListener('keyup', e => keys[e.code] = false);
 
-// Hand fit in VR: fingers follow where the controller points, palms face each other
-const HAND_PITCH = -0.3; // negative tips the fingers down
-const HAND_FORWARD = 0.01; // how far the palm sits ahead of the controller, toward the fingers
-function placeHand(c) {
-  const hand = c.hand.group;
-  hand.quaternion.setFromEuler(new THREE.Euler(HAND_PITCH, 0, c.hand.side * Math.PI / 2))
-    .premultiply(c.quaternion);
-  // The grip position is the middle of your closed fist
-  hand.position.set(0, 0, 0.044 + HAND_FORWARD).applyQuaternion(hand.quaternion).negate().add(c.grip.position);
-  hand.visible = c.visible;
-}
-
-// Thumb directions, open and wrapped over a fist (x is mirrored for the right hand)
-function thumbPose(side) {
-  const aim = v => new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), v.normalize());
-  const openRoot = aim(new THREE.Vector3(0.7 * side, -0.05, -0.7));
-  const closedRoot = aim(new THREE.Vector3(0.1 * side, -0.72, -0.69));
-  // The tip only bends one way from the base joint, with no twisting
-  const bend = new THREE.Vector3(-0.65 * side, -0.4, -0.65).normalize().applyQuaternion(closedRoot.clone().invert());
-  return { openRoot, closedRoot, closedTip: aim(bend), openTip: new THREE.Quaternion() };
-}
-
-// Holding a log: each joint bends until its finger rests against the wood
-const HOLD = { r: 0.033, y: -0.049, z: 0.022 };
-function wrapAngles(y, z, lengths, radius, from, way) {
-  const reach = HOLD.r + radius * 0.92, angles = [];
-  let angle = from;
-  for (const length of lengths) {
-    const clear = a => {
-      const dy = -Math.sin(a), dz = -Math.cos(a);
-      const t = Math.min(Math.max((HOLD.y - y) * dy + (HOLD.z - z) * dz, 0), length);
-      return Math.hypot(y + dy * t - HOLD.y, z + dz * t - HOLD.z) >= reach;
-    };
-    let turned = 0;
-    while (turned < 1.7 && clear(angle + way * 0.02)) { angle += way * 0.02; turned += 0.02; }
-    angles.push(angle);
-    y -= Math.sin(angle) * length;
-    z -= Math.cos(angle) * length;
-  }
-  return angles;
-}
-
-// Hands: rounded palm, four three-joint fingers and a two-joint thumb. side is +1 left, -1 right.
-function makeHand(side) {
-  const group = new THREE.Group();
-  function shape(geometry, x, y, z) {
-    const m = new THREE.Mesh(geometry, skin);
-    m.position.set(x, y, z);
-    group.add(m);
-    return m;
-  }
-  function digit(x, y, z, lengths, radius) {
-    const joints = [];
-    let parent = group;
-    lengths.forEach((length, i) => {
-      const joint = new THREE.Group(), r = radius * (1 - i * 0.09);
-      joint.rotation.order = 'YXZ';
-      if (i === 0) joint.position.set(x, y, z);
-      else joint.position.z = -lengths[i - 1];
-      const bone = new THREE.Mesh(new THREE.CapsuleGeometry(r, length, 6, 14).rotateX(Math.PI / 2), skin);
-      bone.position.z = -length / 2;
-      joint.add(bone);
-      parent.add(joint);
-      parent = joint;
-      joints.push(joint);
-    });
-    return joints;
-  }
-  shape(new RoundedBoxGeometry(0.084, 0.03, 0.088, 5, 0.014), 0, 0, 0.044);
-  // index, middle, ring, little: position across the palm, size, spread when open
-  const fingers = [[0.03, 0.95, 0.2], [0.01, 1.05, 0.06], [-0.01, 0.98, -0.09], [-0.029, 0.8, -0.27]]
-    .map(([x, size, spread]) => {
-      const lengths = [0.031 * size, 0.023 * size, 0.018 * size], radius = 0.0105 * (0.6 + size * 0.4);
-      const [a, b, c] = wrapAngles(0, 0.004, lengths, radius, 0, 1);
-      return { spread, wrapped: [a, b - a, c - b], joints: digit(x * side, 0, 0.004, lengths, radius) };
-    });
-  const thumb = digit(0.034 * side, -0.006, 0.062, [0.04, 0.028], 0.0125);
-  // The thumb closes round the other side of the log
-  const [first, second] = wrapAngles(-0.006, 0.062, [0.04, 0.028], 0.0125, 2.6, -1).map(a =>
-    new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -Math.sin(a), -Math.cos(a))));
-  const holdThumb = { root: first, tip: first.clone().invert().multiply(second) };
-  return { group, side, fingers, thumb, thumbShape: thumbPose(side), holdThumb, log: null, wrap: 0, curl: [0, 0, 0], speed: [0, 0, 0] };
-}
-
-// On a flat screen the pawn holds its own hands, worked by three hold buttons
-const held = [false, false, false]; // trigger, grip, face buttons
-document.querySelectorAll('#press button').forEach((button, i) => {
-  button.onpointerdown = e => { button.setPointerCapture(e.pointerId); held[i] = true; };
-  button.onpointerup = button.onpointercancel = () => held[i] = false;
-});
-const flatHands = [1, -1].map(thumbSide => {
-  const hand = makeHand(thumbSide);
-  hand.group.scale.setScalar(1.8);
-  hand.group.rotation.set(-0.6, 0, thumbSide * Math.PI / 2); // palms in, thumbs up
-  pawn.add(hand.group);
-  return hand;
-});
-
-function pose(hand, wanted, dt) {
-  // A critically damped spring eases in and eases out, without overshooting
-  const stiffness = 14;
-  hand.curl.forEach((value, i) => {
-    hand.speed[i] += (stiffness * stiffness * (wanted[i] - value) - 2 * stiffness * hand.speed[i]) * dt;
-    hand.curl[i] = value + hand.speed[i] * dt;
-  });
-  const [trigger, grip, face] = hand.curl;
-  hand.fingers.forEach((f, i) => {
-    const amount = i === 0 ? trigger : grip, [a, b, c] = f.joints;
-    a.rotation.y = -hand.side * f.spread * (1 - amount); // spread when open, together in a fist
-    a.rotation.x = -0.05 - amount * 1.45;
-    b.rotation.x = -0.08 - amount * 1.65;
-    c.rotation.x = -0.05 - amount * 1.1;
-  });
-  // The thumb also wraps over a closed fist
-  const t = Math.max(face, Math.min(trigger, grip) * 0.9);
-  const [root, tip] = hand.thumb, p = hand.thumbShape, k = THREE.MathUtils.clamp(t, 0, 1);
-  root.quaternion.slerpQuaternions(p.openRoot, p.closedRoot, k);
-  tip.quaternion.slerpQuaternions(p.openTip, p.closedTip, k);
-  // With a log in the hand, the fingers settle around it
-  hand.wrap += ((hand.log ? 1 : 0) - hand.wrap) * Math.min(dt * 16, 1);
-  const w = hand.wrap;
-  if (w < 0.001) return;
-  for (const f of hand.fingers) {
-    f.joints.forEach((joint, i) => joint.rotation.x += (-f.wrapped[i] - joint.rotation.x) * w);
-    f.joints[0].rotation.y *= 1 - w;
-  }
-  root.quaternion.slerp(hand.holdThumb.root, w);
-  tip.quaternion.slerp(hand.holdThumb.tip, w);
-}
-
-function animateHands(dt) {
-  flatHands.forEach((hand, i) => {
-    hand.group.visible = !renderer.xr.isPresenting;
-    if (hand.log) hand.group.position.set(i ? 0.24 : -0.24, stand - 0.42, -0.45); // held up where you can see it
-    else hand.group.position.set(i ? 0.38 : -0.38, stand - 0.6, -0.1);
-    pose(hand, held.map(Number), dt);
-  });
-  for (const c of controllers) {
-    const buttons = c.userData.gamepad?.buttons;
-    if (!c.hand || !buttons) continue;
-    placeHand(c);
-    // 3 is the stick click; 4 and 5 are A/B or X/Y
-    const thumbDown = buttons[3]?.pressed || buttons[4]?.touched || buttons[4]?.pressed || buttons[5]?.touched || buttons[5]?.pressed;
-    pose(c.hand, [buttons[0]?.value || 0, buttons[1]?.value || 0, thumbDown ? 1 : 0], dt);
-  }
-}
-
-const ray = new THREE.Raycaster();
-const rotation = new THREE.Matrix4();
-const ground = new THREE.Plane(THREE.Object3D.DEFAULT_UP, 0);
-const controllers = [0, 1].map(i => {
-  const c = renderer.xr.getController(i);
-  c.addEventListener('connected', e => {
-    c.userData = e.data;
-    const side = e.data.handedness === 'left' ? 1 : -1;
-    if (c.hand?.log) reset(c.hand.log);
-    c.hand?.group.removeFromParent();
-    c.hand = makeHand(side);
-    rig.add(c.hand.group);
-  });
-  
-  
-  rig.add(c);
-  const grip = renderer.xr.getControllerGrip(i); // where your palm actually is
-  rig.add(grip);
-  c.grip = grip;
-  return c;
-});
-
-// Turn around your own head, not the centre of the room
-function turn(angle) {
-  camera.getWorldPosition(head);
-  player.position.sub(head).applyAxisAngle(THREE.Object3D.DEFAULT_UP, angle).add(head);
-  player.rotation.y += angle;
-}
-
-addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  viewCamera.aspect = camera.aspect;
-  viewCamera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
-});
-
-let heldTurn = 0;
-const snapAngle = () => settings.turning === 'snap45' ? Math.PI / 4 : Math.PI / 6;
-for (const [id, way] of [['left', 1], ['right', -1]]) {
-  const button = document.getElementById(id);
-  button.onclick = () => { if (settings.turning.startsWith('snap')) camera.rotation.y += way * snapAngle(); };
-  button.onpointerdown = () => heldTurn = way;
-  button.onpointerup = button.onpointerleave = button.onpointercancel = () => heldTurn = 0;
-}
-
-// Landing: a low thud and a puff of dust
-let settle = 1, audio;
-const lastDir = new THREE.Vector3(0, 0, -1);
-const dust = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 32), new THREE.MeshBasicMaterial({ color: '#8d8371', transparent: true, opacity: 0, depthWrite: false }));
-dust.rotation.x = -Math.PI / 2;
 scene.add(dust);
-const wake = () => { audio ||= new AudioContext(); audio.resume(); };
-addEventListener('pointerdown', wake);
-addEventListener('keydown', wake);
-controllers.forEach(c => c.addEventListener('selectstart', wake));
-function land() {
-  settle = 0;
-  dust.position.set(base.x, 0.015, base.z);
-  if (!audio) return;
-  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
-  tone.frequency.setValueAtTime(130, now);
-  tone.frequency.exponentialRampToValueAtTime(45, now + 0.12);
-  volume.gain.setValueAtTime(0.35, now);
-  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-  tone.connect(volume).connect(audio.destination);
-  tone.start(now);
-  tone.stop(now + 0.17);
-}
 
 // On-screen joysticks for flat play: x and y run from -1 to 1
 function joystick(id, onRelease) {
@@ -1017,22 +1342,52 @@ function mirrorDetail() {
   mirror.getRenderTarget().setSize(near ? 384 : 160, near ? 720 : 300);
 }
 
-// A short falling tone: clicks, latches and door thumps
-function thud(pitch, length, loud, delay = 0) {
+// A wooden chess piece knocking on the board: a tiny click, then the wood ringing briefly
+function clack(pitch, loud, delay = 0, ring = 1, to = null) {
   if (!audio) return;
-  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime + delay;
-  tone.type = 'triangle';
-  tone.frequency.setValueAtTime(pitch, now);
-  tone.frequency.exponentialRampToValueAtTime(pitch * 0.5, now + length);
-  volume.gain.setValueAtTime(loud, now);
-  volume.gain.exponentialRampToValueAtTime(0.001, now + length);
-  tone.connect(volume).connect(audio.destination);
-  tone.start(now);
-  tone.stop(now + length + 0.02);
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, Math.round(rate * 0.16 * ring), rate), data = buffer.getChannelData(0);
+  const tune = pitch * (0.96 + Math.random() * 0.08);
+  const wave = (f, t, fade) => Math.sin(t * f * Math.PI * 2) * Math.exp(-t * fade / ring);
+  for (let i = 0; i < data.length; i++) {
+    const t = i / rate;
+    data[i] = 0.55 * wave(tune, t, 55) + 0.28 * wave(tune * 2.32, t, 95) + 0.14 * wave(tune * 3.9, t, 150)
+      + 0.4 * wave(175, t, 45) // the board underneath
+      + (Math.random() * 2 - 1) * 0.5 * Math.exp(-t * 900);
+  }
+  const source = audio.createBufferSource(), volume = audio.createGain();
+  source.buffer = buffer;
+  volume.gain.value = loud;
+  source.connect(volume).connect(to || out());
+  source.start(audio.currentTime + delay);
+}
+// A wooden spoon on a steel blade: a dry knock with a short, thin ring
+function clink(loud) {
+  if (!audio) return;
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, Math.round(rate * 0.22), rate), data = buffer.getChannelData(0);
+  const tune = 0.95 + Math.random() * 0.1;
+  const wave = (f, t, fade) => Math.sin(t * f * tune * Math.PI * 2) * Math.exp(-t * fade);
+  for (let i = 0; i < data.length; i++) {
+    const t = i / rate;
+    data[i] = 0.6 * wave(330, t, 60) + 0.25 * wave(820, t, 85) // the wood
+      + 0.2 * wave(2150, t, 24) + 0.12 * wave(3380, t, 32) + 0.07 * wave(4900, t, 45) // the steel
+      + (Math.random() * 2 - 1) * 0.4 * Math.exp(-t * 700);
+  }
+  const source = audio.createBufferSource(), volume = audio.createGain();
+  source.buffer = buffer;
+  volume.gain.value = loud;
+  source.connect(volume).connect(out());
+  source.start();
+}
+// A move made: the piece is lifted, then set down firmly
+function moveSound() {
+  clack(1150, 0.12, 0, 0.5);
+  clack(620, 0.45, 0.16, 1.4);
+}
+function thud(pitch, length, loud, delay = 0) { // every knock and latch is wood on wood now
+  clack(280 + pitch, Math.min(loud * 1.6, 0.6), delay, Math.min(Math.max(length * 9, 0.6), 1.6));
 }
 
 // Fire: a soft rumble and hiss with clusters of sharp crackles, louder the closer you stand
-let fire = null, blaze = 0; // blaze: 0 is a dying fire, 3 is roaring
 function fireLoop() {
   const rate = audio.sampleRate, buffer = audio.createBuffer(1, rate * 9, rate), data = buffer.getChannelData(0);
   let brown = 0;
@@ -1067,12 +1422,12 @@ function fireSound() {
     fire.gain.value = 0;
     source.buffer = fireLoop();
     source.loop = true;
-    source.connect(fire).connect(audio.destination);
+    source.connect(fire).connect(out());
     source.start();
   }
   const distance = Math.hypot(head.x + 2, head.z - (wall / 2 - 0.25));
   const closeness = THREE.MathUtils.clamp(1 - (distance - 0.6) / 1.8, 0, 1); // fades out within 2.4 m
-  fire.gain.setTargetAtTime((0.006 + 0.13 * closeness ** 3) * (1 + blaze * 0.25), audio.currentTime, 0.2);
+  fire.gain.setTargetAtTime((0.009 + 0.2 * closeness ** 3) * (1 + blaze * 0.4) * (1 - 0.7 * ember), audio.currentTime, 0.2);
 }
 
 // 0 main room, 1 kitchen, 2 children's bedroom
@@ -1126,12 +1481,12 @@ const family = [
     part(new THREE.CylinderGeometry(0.15, 0.23, 0.5, 20, 1, true, Math.PI - 0.9, 1.8), mat('#d8cfb8'), 0.45, figure);
   } }),
   // son: flat cap
-  relative({ size: 0.62, color: '#b5aa8e', sash: '#27415f', home: mainArea, start: [-1.6, 0.8], extra: face => {
+  relative({ size: 0.62, color: '#b5aa8e', sash: '#27415f', home: mainArea, start: [-0.1, -5.1], extra: face => {
     part(new THREE.CylinderGeometry(0.15, 0.19, 0.07, 20), mat('#27415f'), 0.15, face);
     part(new THREE.BoxGeometry(0.19, 0.025, 0.1), mat('#27415f'), 0.125, face).position.z = -0.18;
   } }),
   // daughter: a bow
-  relative({ size: 0.55, color: '#d3c5a3', sash: '#8c3b4a', home: mainArea, start: [1.8, 0.6], extra: face => {
+  relative({ size: 0.55, color: '#d3c5a3', sash: '#8c3b4a', home: mainArea, start: [1.3, -5.0], extra: face => {
     for (const side of [-1, 1]) {
       const loop = part(new THREE.ConeGeometry(0.06, 0.13, 10), mat('#8c3b4a'), 0.19, face);
       loop.position.x = side * 0.065;
@@ -1145,6 +1500,7 @@ family[1].side = -1; // your son keeps to the left
 family[2].side = 1; // your daughter to the right
 
 // Things they sometimes say as you come close: wife, son, daughter
+const TYPE_SPEED = 30; // letters a second
 const LINES = [
   [ // your wife, to her husband
     'Eat something before they call you, love.', 'You were talking in your sleep again.', 'Promise me you will come home to me.',
@@ -1182,7 +1538,6 @@ function chat(p, t) {
   say(p, line, t, 4);
 }
 function say(p, line, t, seconds) {
-  p.until = t + seconds;
   if (!p.bubble) {
     p.page = document.createElement('canvas');
     p.page.width = 512;
@@ -1194,6 +1549,23 @@ function say(p, line, t, seconds) {
     scene.add(p.bubble);
   }
   const c = p.page.getContext('2d');
+  c.font = '34px Georgia';
+  const rows = [''];
+  for (const word of line.split(' ')) { // lay out the whole line first, so words never jump
+    const last = rows.length - 1, longer = (rows[last] + ' ' + word).trim();
+    if (c.measureText(longer).width > 460) rows.push(word);
+    else rows[last] = longer;
+  }
+  Object.assign(p, { rows, length: rows.join('').length, typed: 0, shownLetters: -1 });
+  p.until = t + seconds + p.length / TYPE_SPEED;
+  drawBubble(p);
+  p.bubble.visible = true;
+}
+function drawBubble(p) {
+  const letters = Math.min(Math.floor(p.typed), p.length);
+  if (letters === p.shownLetters) return false;
+  p.shownLetters = letters;
+  const c = p.page.getContext('2d');
   c.clearRect(0, 0, 512, 160);
   c.fillStyle = '#211a14';
   c.beginPath();
@@ -1201,18 +1573,20 @@ function say(p, line, t, seconds) {
   c.fill();
   c.fillStyle = '#fbf1dc';
   c.font = '34px Georgia';
-  c.textAlign = 'center';
+  c.textAlign = 'left';
   c.textBaseline = 'middle';
-  const rows = [''];
-  for (const word of line.split(' ')) {
-    const last = rows.length - 1, longer = (rows[last] + ' ' + word).trim();
-    if (c.measureText(longer).width > 460) rows.push(word);
-    else rows[last] = longer;
-  }
-  rows.forEach((row, i) => c.fillText(row, 256, 80 + (i - (rows.length - 1) / 2) * 44));
+  let left = letters;
+  p.rows.forEach((row, i) => {
+    c.fillText(row.slice(0, Math.max(left, 0)), 256 - c.measureText(row).width / 2, 80 + (i - (p.rows.length - 1) / 2) * 44);
+    left -= row.length;
+  });
   p.words.needsUpdate = true;
-  p.bubble.visible = true;
-  thud(430, 0.09, 0.08);
+  return true;
+}
+// One little blip for each new letter, with a voice for each of your family
+function blip(p, distance) {
+  const near = THREE.MathUtils.clamp(1 - (distance - 1) / 2.5, 0.15, 1);
+  clack([520, 760, 940][family.indexOf(p)], 0.11 * near, 0, 0.4);
 }
 
 // Pick a new stroll: mostly within their own room, now and then through the doorway
@@ -1242,6 +1616,7 @@ function wander(p) {
       return Math.hypot(to[0] - spot[0], to[1] - spot[1]) < 1;
     });
     if (taken) continue;
+    if (story.cutting && [0.25, 0.5, 0.75, 1].some(k => offStation(x + (to[0] - x) * k, z + (to[1] - z) * k) < 1.3)) continue;
     if (pathClear(x, z, ...to)) { p.path = [to]; return; }
   }
   if (here.door && pathClear(x, z, ...here.door)) p.path = [[...here.door]];
@@ -1266,7 +1641,7 @@ function footstep(p, distance) {
   tone.frequency.exponentialRampToValueAtTime(45, now + 0.12);
   volume.gain.setValueAtTime((0.02 + 0.33 * closeness ** 2) * wallsBetween, now);
   volume.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-  tone.connect(volume).connect(audio.destination);
+  tone.connect(volume).connect(out());
   tone.start(now);
   tone.stop(now + 0.17);
 }
@@ -1275,7 +1650,7 @@ function updateFamily(dt, t) {
     const at = p.root.position;
     if (p.abed) { // tucked up with eyes closed
       if (p.bubble) p.bubble.visible = false;
-      p.dots.forEach(e => e.scale.y = 0.1);
+      p.dots.forEach(e => e.scale.y = p.asleep ? 0.1 : 1);
       continue;
     }
     const dx = head.x - at.x, dz = head.z - at.z, distance = Math.hypot(dx, dz);
@@ -1284,6 +1659,10 @@ function updateFamily(dt, t) {
     p.near = noticed;
     if (p.bubble?.visible) {
       p.bubble.position.set(at.x, at.y + 1.5 * p.size + 0.38, at.z);
+      if (p.typed < p.length) {
+        p.typed += dt * TYPE_SPEED;
+        if (drawBubble(p)) blip(p, distance);
+      }
       if (t > p.until) p.bubble.visible = false;
     }
     const ease = 1 - Math.exp(-dt * 6);
@@ -1355,104 +1734,14 @@ function updateFamily(dt, t) {
 }
 
 // The title screen: a black void with a board you point at (VR) or click
-const menuScene = new THREE.Scene();
-menuScene.background = new THREE.Color('#000000');
-menuScene.add(new THREE.HemisphereLight('#ffffff', '#554433', 2));
-const sign = document.createElement('canvas');
-sign.width = 640;
-sign.height = 704;
-const signTexture = new THREE.CanvasTexture(sign);
-signTexture.colorSpace = THREE.SRGBColorSpace;
-const board = new THREE.Mesh(new THREE.PlaneGeometry(1, 1.1), new THREE.MeshBasicMaterial({ map: signTexture }));
-menuScene.add(board);
-
-const TURNS = { snap30: 'Angled 30°', snap45: 'Angled 45°', smooth: 'Smooth', off: 'Off' };
-let inMenu = true, page = 'main', buttons = [], placeIn = 1, note = '';
-function calibrate() {
-  if (!renderer.xr.isPresenting) return false;
-  rig.position.y = 1.6 - camera.position.y; // your eyes now sit at standing height
-  return true;
-}
-function save() {
-  for (const id of ['left', 'right']) document.getElementById(id).style.visibility = settings.turning === 'off' ? 'hidden' : 'visible';
-  try { localStorage.setItem('pawnSettings', JSON.stringify(settings)); } catch {}
-}
-function drawMenu() {
-  buttons = page === 'main' ? [
-    { label: 'Start game', y: 330, run: startGame },
-    { label: 'Settings', y: 450, run: () => { page = 'settings'; } }
-  ] : [
-    { label: `Turning: ${TURNS[settings.turning]}`, y: 115, run: () => {
-      const modes = Object.keys(TURNS);
-      settings.turning = modes[(modes.indexOf(settings.turning) + 1) % modes.length];
-    } },
-    { label: `Posture: ${settings.seated ? 'Seated' : 'Standing'}`, y: 200, run: () => {
-      settings.seated = !settings.seated;
-      if (!settings.seated) rig.position.y = 0;
-      else calibrate();
-      note = '';
-    } },
-    { label: 'Calibrate height', y: 285, run: () => { note = calibrate() ? 'Height set.' : 'Height calibration works in VR.'; } },
-    { label: `Music: ${settings.music ? 'On' : 'Off'}`, y: 370, run: () => {
-      settings.music = !settings.music;
-      playMusic(true, 0.5); // a preview while you choose
-    } },
-    { label: `Music volume: ${Math.round(settings.volume * 100)}%`, y: 455, run: () => {
-      settings.volume = settings.volume >= 1 ? 0.2 : Math.round((settings.volume + 0.2) * 10) / 10;
-      playMusic(true, 0.3);
-    } },
-    { label: 'Back', y: 560, run: () => { page = 'main'; note = ''; playMusic(false); } }
-  ];
-  const c = sign.getContext('2d');
-  c.fillStyle = '#000000';
-  c.fillRect(0, 0, 640, 704);
-  c.textAlign = 'center';
-  c.textBaseline = 'middle';
-  c.fillStyle = '#e8dfc4';
-  if (page === 'main') {
-    c.font = 'bold 76px Georgia';
-    c.fillText('A Pawn’s', 320, 100);
-    c.fillText('Journey', 320, 188);
-    c.fillStyle = '#8c2a24';
-    c.fillRect(200, 248, 240, 6);
-  } else {
-    c.font = 'bold 56px Georgia';
-    c.fillText('Settings', 320, 70);
-  }
-  for (const b of buttons) {
-    c.fillStyle = b.label === 'Start game' ? '#8c2a24' : '#2e241b';
-    c.fillRect(70, b.y, 500, 76);
-    c.fillStyle = '#fbf1dc';
-    c.font = 'bold 38px Georgia';
-    c.fillText(b.label, 320, b.y + 40);
-  }
-  c.font = '28px Georgia';
-  c.fillStyle = '#c9b98f';
-  c.fillText(note, 320, 670);
-  signTexture.needsUpdate = true;
-}
-function openMenu() {
-  playMusic(false);
-  blackout = null;
-  veil.visible = false;
-  inMenu = true;
-  page = 'main';
-  note = '';
-  heldTurn = 0;
-  placeIn = renderer.xr.isPresenting ? 12 : 1; // give the headset a moment to find you
-  menuScene.add(player);
-  document.body.classList.add('inmenu');
-  if (fire) fire.gain.value = 0;
-  drawMenu();
-}
 // ---- The day's tasks: your wife calls you over and gives them one at a time ----
 const TASKS = [
-  { short: 'Feed the fire', goal: 3, full: 'Your wife: "The fire is dying. Grip three logs by the door and throw them in."' },
-  { short: 'Cut the bread', goal: 3, full: 'Your wife: "Slice the loaf on the kitchen table, would you?"' },
-  { short: 'Spoon-sword duel', goal: 3, full: 'Your son: "Fight me, Father!" Find him, then block when the marker turns red.' },
-  { short: 'Tuck the children in', goal: 2, full: 'Your wife: "It is late. Tuck the children into bed."' }
+  { short: 'Feed the fire with logs', goal: 3, full: 'Your wife: "The fire is dying. Grip three logs by the door and throw them in."' },
+  { short: 'Cut bread on gold line', goal: 7, full: 'Walk to the kitchen table. Grip the knife, lift it, and chop down on the gold line.' },
+  { short: 'Move to block his swings', goal: 4, full: 'Block four in a row in your son\u2019s room. Blade flat for overheads, upright for side swings. Move as he strikes.' },
+  { short: 'Tuck the children into bed', goal: 2, full: 'Your wife: "It is late. Tuck the children in." Grip each blanket and pull it up to their chin.' }
 ];
-const story = { i: 0, stage: 'wait', timer: 3, line: 0, lineTime: 0, active: false, count: 0, shown: 0, after: 0, duel: null };
+const story = { i: 0, stage: 'wait', cutting: false, sparring: false, timer: 7, line: 0, lineTime: 0, active: false, count: 0, shown: 0, after: 0, duel: null };
 let dusk = 1;
 const add = (parent, geometry, material, x, y, z) => {
   const m = new THREE.Mesh(geometry, material);
@@ -1479,14 +1768,31 @@ function reset(log) { // back to the pile
 const loose = () => logs.filter(l => l.state === 'pile' || l.state === 'rest').reverse();
 const burning = () => logs.filter(l => l.state === 'burning').length;
 const canGrab = () => !inMenu && !blackout && story.active && story.i === 0;
+// Rough bark meeting your palm
+function grabSound() {
+  if (!audio) return;
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, Math.round(rate * 0.12), rate), data = buffer.getChannelData(0);
+  let low = 0;
+  for (let i = 0; i < data.length; i++) {
+    const t = i / rate;
+    low += (Math.random() * 2 - 1 - low) * 0.12;
+    data[i] = low * 1.6 * Math.exp(-t * 38) + 0.5 * Math.sin(t * Math.PI * 2 * 130) * Math.exp(-t * 55);
+  }
+  const source = audio.createBufferSource(), volume = audio.createGain();
+  source.buffer = buffer;
+  volume.gain.value = 0.35;
+  source.connect(volume).connect(out());
+  source.start();
+}
 function hold(hand, log, flat) {
   hand.log = log;
+  grabSound();
+  controllers.find(c => c.hand === hand)?.userData.gamepad?.hapticActuators?.[0]?.pulse(0.5, 45);
   Object.assign(log, { state: 'held', hand, trail: [] });
   hand.group.add(log.mesh);
   log.mesh.position.set(0, HOLD.y, HOLD.z);
   log.mesh.rotation.set(0, 0, 0);
   log.mesh.scale.set(flat ? 0.7 : 1, 1, 1);
-  thud(200, 0.1, 0.2);
 }
 function release(hand, velocity) {
   const log = hand.log;
@@ -1540,10 +1846,11 @@ function flight(log, dt) {
 const palm = hand => hand.group.localToWorld(new THREE.Vector3(0, HOLD.y, HOLD.z));
 controllers.forEach(c => {
   c.addEventListener('squeezestart', () => {
-    if (!canGrab() || !c.hand || c.hand.log) return;
+    if (!canGrab() || !c.hand || c.hand.log || c.hand.sword) return;
     placeHand(c);
     c.hand.group.updateWorldMatrix(true, false);
     const at = palm(c.hand);
+    if (!carry.hand && atHip(c.hand)) return; // reaching for your sword
     aimFrom(c);
     const log = loose().find(l => l.mesh.position.distanceTo(at) < 0.35) ||
       loose().find(l => withinReach(l.mesh.position) && ray.ray.intersectsSphere(new THREE.Sphere(l.mesh.position, 0.25)));
@@ -1558,18 +1865,35 @@ controllers.forEach(c => {
   });
 });
 // In the window there is no real grip: the Grip button (or G) picks up, and again throws
+function toggleSword() {
+  if (flatHands[1].sword) toss();
+  else if (!inMenu && !blackout && carry.state === 'sheathed') draw(flatHands[1]);
+}
 function flatGrip() {
   if (renderer.xr.isPresenting || inMenu) return;
   const hand = flatHands[1];
+  if (atTable() && story.count < 3) return blade.state === 'held' ? putBack() : takeKnife(hand);
+  if (atTable()) { // pick up a slice, press again to put it in the basket
+    if (hand.food) {
+      const piece = hand.food;
+      detach(piece);
+      return intoBasket(piece);
+    }
+    if (blade.state === 'held') putBack();
+    const piece = pieces.find(p => p.state !== 'basket');
+    return piece && grabPiece(hand, piece);
+  }
   if (hand.log) {
     camera.getWorldDirection(look);
     const flat = Math.hypot(look.x, look.z) || 1;
     return release(hand, { x: look.x / flat * 3, y: 2, z: look.z / flat * 3 });
   }
-  if (!canGrab()) return;
+  if (!canGrab()) return toggleSword();
   const away = l => Math.hypot(l.mesh.position.x - head.x, l.mesh.position.z - head.z);
   const log = loose().filter(l => withinReach(l.mesh.position)).sort((a, b) => away(a) - away(b))[0];
-  if (log) hold(hand, log, true);
+  if (!log) return toggleSword();
+  if (hand.sword) sheathe();
+  hold(hand, log, true);
 }
 document.querySelectorAll('#press button')[1].addEventListener('pointerdown', flatGrip);
 addEventListener('keydown', e => { if (e.code === 'KeyG' && !e.repeat) flatGrip(); });
@@ -1626,9 +1950,9 @@ function whoosh() {
   tone.frequency.exponentialRampToValueAtTime(900, now + 0.25);
   tone.frequency.exponentialRampToValueAtTime(120, now + 0.9);
   volume.gain.setValueAtTime(0.001, now);
-  volume.gain.exponentialRampToValueAtTime(0.22, now + 0.2);
+  volume.gain.exponentialRampToValueAtTime(0.42, now + 0.2);
   volume.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
-  source.connect(tone).connect(volume).connect(audio.destination);
+  source.connect(tone).connect(volume).connect(out());
   source.start(now);
   source.stop(now + 1);
 }
@@ -1655,16 +1979,18 @@ scene.add(hearth);
 function updateFire(dt, t) {
   blaze += (burning() - blaze) * Math.min(dt * 1.4, 1);
   flare = Math.max(flare - dt * 0.9, 0);
-  const s = blaze / 3, spread = 0.17 + 0.2 * s;
+  const embered = story.sleep || night.stage === 'up'; // hours have passed
+  ember += ((embered ? 1 : 0) - ember) * Math.min(dt * 0.6, 1);
+  const s = blaze / 3 * (1 - 0.9 * ember), spread = 0.17 + 0.2 * s, low = 1 - 0.65 * ember;
   for (const f of tongues) {
     const x = f.across * spread, flick = 1 + Math.sin(t * 11 + f.seed) * 0.16 + Math.sin(t * 19 + f.seed * 3) * 0.1;
-    const tall = (0.17 + 0.68 * s) * (1 - f.across * f.across * 0.45) * f.share * flick * (1 + flare * 0.25);
+    const tall = low * (0.17 + 0.68 * s) * (1 - f.across * f.across * 0.45) * f.share * flick * (1 + flare * 0.25);
     const thick = f.width * (0.55 + 0.6 * s);
     f.m.position.x = fx + x + Math.sin(t * 5 + f.seed) * 0.012;
     f.m.scale.set(thick, Math.min(tall, 0.98), thick * 0.7);
     f.m.rotation.z = Math.sin(t * 6.5 + f.seed) * 0.1 - x * 0.15;
   }
-  const count = Math.round(8 + 52 * s);
+  const count = Math.round((8 + 52 * s) * low);
   for (let i = 0; i < count; i++) {
     const age = (t * (0.45 + (i % 7) * 0.07) + i * 0.137) % 1;
     sparks[i * 3] = fx + Math.sin(i * 12.9) * spread + Math.sin(t * 3 + i) * 0.04 * age;
@@ -1674,25 +2000,1565 @@ function updateFire(dt, t) {
   sparkShape.setDrawRange(0, count);
   sparkShape.attributes.position.needsUpdate = true;
   charred.emissiveIntensity = 0.55 + Math.sin(t * 4) * 0.15;
-  hearth.intensity = (2 + 11 * s + flare * 4) * (1 + Math.sin(t * 13) * 0.08 + Math.sin(t * 7.3) * 0.06);
+  hearth.intensity = low * (2 + 11 * s + flare * 4) * (1 + Math.sin(t * 13) * 0.08 + Math.sin(t * 7.3) * 0.06);
 }
 
 // Bread on the kitchen table, in four slices
 const crust = mat('#a57a45');
-const slices = [0, 1, 2, 3].map(i => add(scene, new THREE.CylinderGeometry(0.1, 0.1, 0.065, 16).rotateZ(Math.PI / 2), crust, -6.05 + i * 0.067, 0.87, 0.85));
+const slices = [0, 1, 2, 3].map(i => add(scene, new THREE.CylinderGeometry(0.08, 0.08, 0.064, 18).rotateZ(Math.PI / 2), crust, -5.9 - i * 0.065, 0.88, 1.16));
+// ---- Cutting the bread: a board, a knife you can hold, and slices that topple ----
+add(scene, new THREE.BoxGeometry(0.62, 0.022, 0.3), mat('#9a7448'), -5.81, 0.791, 1.14);
+const knife = new THREE.Group();
+// shapes are drawn flat: x runs along the knife, y across it; the serrated edge is on -y
+function slab(points, thick, material) {
+  const outline = new THREE.Shape(points.map(([x, y]) => new THREE.Vector2(x, y)));
+  const geometry = new THREE.ExtrudeGeometry(outline, { depth: thick, bevelEnabled: false });
+  geometry.translate(0, 0, -thick / 2).rotateX(Math.PI / 2);
+  const m = add(knife, geometry, material, 0, 0, 0);
+  m.material.side = THREE.DoubleSide;
+  return m;
+}
+const wood2 = new THREE.MeshLambertMaterial({ color: '#5b3a22' });
+add(knife, new THREE.CapsuleGeometry(HILT.r, 0.1, 6, 16).rotateZ(Math.PI / 2).scale(1, 0.85, 1.05), wood2, -0.004, 0, 0);
+for (const x of [-0.035, 0.028]) // rivets
+  add(knife, new THREE.CylinderGeometry(0.0045, 0.0045, HILT.r * 1.75, 10), mat('#c9c4b5'), x, 0, 0);
+const steel = new THREE.MeshLambertMaterial({ color: '#dfe4e8', emissive: '#3a4046' });
+add(knife, new THREE.CylinderGeometry(0.015, 0.015, 0.022, 14).rotateZ(Math.PI / 2).scale(1, 0.75, 1.1), steel, 0.07, 0, 0); // collar
+const teeth = [];
+for (let x = 0.08; x < 0.305; x += 0.015) teeth.push([x, -0.017], [x + 0.0075, -0.0225]);
+slab([[0.075, 0.015], [0.31, 0.015], [0.328, 0.01], [0.335, 0], [0.328, -0.01], [0.314, -0.017],
+  ...teeth.reverse(), [0.08, -0.015], [0.075, -0.015]], 0.004, steel);
+scene.add(knife);
+const guide = add(scene, new THREE.BoxGeometry(0.008, 0.004, 0.17), new THREE.MeshBasicMaterial({ color: '#ffd23f', fog: false }), 0, 0.965, 1.16);
+guide.visible = false;
+const blade = { state: 'rest', hand: null, armed: false, chop: 0, t: 0, from: new THREE.Vector3(), turn: new THREE.Quaternion() };
+function putBack() {
+  if (blade.hand) blade.hand.knife = false;
+  scene.attach(knife);
+  knife.position.set(-5.78, 0.825, 1.285); // along the edge nearest you
+  knife.rotation.set(0, 0, 0);
+  knife.scale.set(1, 1, 1);
+  Object.assign(blade, { state: 'rest', hand: null, chop: 0, armed: false });
+}
+putBack();
+function takeKnife(hand) {
+  Object.assign(blade, { state: 'held', hand, armed: false, chop: 0 });
+  hand.knife = true;
+  hand.group.add(knife); // handle across the palm, blade out past the thumb, edge by the knuckles
+  knife.position.set(0, HILT.y, HILT.z);
+  knife.rotation.set(0, hand.side > 0 ? 0 : Math.PI, 0);
+  knife.scale.set(1, 1, hand.side > 0 ? 1 : -1);
+  thud(240, 0.08, 0.18);
+}
+function dropKnife() { // let go and it glides back to its place
+  if (blade.hand) blade.hand.knife = false;
+  knife.scale.set(1, 1, 1);
+  scene.attach(knife);
+  Object.assign(blade, { state: 'back', hand: null, t: 0 });
+  blade.from.copy(knife.position);
+  blade.turn.copy(knife.quaternion);
+}
+// Cut slices topple like dominoes. Each has its own spot on the board and leans on whatever is
+// really beneath it, so nothing hangs in the air or passes through anything else.
+const WIDE = 0.064, TALL = 0.16, BOARD = 0.802;
+const SPOTS = [-5.696, -5.807, -5.935, -6.063]; // where each slice's bottom edge ends up
+const pile = []; // by slice number
+// the side view of a slice tipped over by 'angle' about its bottom edge at x
+const outline2d = (x, angle) => [[0, 0], [-WIDE, 0], [-WIDE, TALL], [0, TALL]].map(([a, b]) =>
+  [x + a * Math.cos(angle) + b * Math.sin(angle), BOARD - a * Math.sin(angle) + b * Math.cos(angle)]);
+function overlaps(one, two) {
+  return [one, two].every(shape => shape.every((from, i) => { // no side of either separates them
+    const to = shape[(i + 1) % 4], nx = to[1] - from[1], ny = from[0] - to[0], size = Math.hypot(nx, ny);
+    const span = corners => corners.map(c => (c[0] * nx + c[1] * ny) / size);
+    const a = span(one), b = span(two);
+    return Math.min(Math.max(...a), Math.max(...b)) - Math.max(Math.min(...a), Math.min(...b)) > 0.0006;
+  }));
+}
+// How far each slice can tip before it meets the board or a slice already down
+function restAngles(extra) {
+  const angles = [], shapes = [];
+  for (let i = 0; i < 4; i++) {
+    if (!pile[i] || !(pile[i].down || i === extra)) continue;
+    const clear = a => !shapes.some(other => overlaps(outline2d(SPOTS[i], a), other));
+    let low = 0, high = Math.PI / 2;
+    for (let a = 0.02; a < high; a += 0.02) {
+      if (clear(a)) low = a;
+      else { high = a; break; }
+    }
+    for (let n = 0; n < 12; n++) { const mid = (low + high) / 2; if (clear(mid)) low = mid; else high = mid; }
+    angles[i] = clear(Math.PI / 2) && high === Math.PI / 2 ? high : low;
+    shapes.push(outline2d(SPOTS[i], angles[i]));
+  }
+  return angles;
+}
+// Where the middle of a slice sits for a given bottom edge and tip
+const slicePlace = (x, angle) => new THREE.Vector3(x - WIDE / 2 * Math.cos(angle) + TALL / 2 * Math.sin(angle),
+  BOARD + WIDE / 2 * Math.sin(angle) + TALL / 2 * Math.cos(angle), 1.16);
+function topple(i, wait) {
+  pile[i] = { slice: slices[i], t: 0, wait, from: slices[i].position.x + WIDE / 2, angle: 0, down: true };
+}
+// Crust crackling, a few strokes of the serrated edge, then the knife meeting the board
+function sliceSound() {
+  if (!audio) return;
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, Math.round(rate * 0.46), rate), data = buffer.getChannelData(0);
+  let low = 0, crackle = 0;
+  for (let i = 0; i < data.length; i++) {
+    const t = i / rate, noise = Math.random() * 2 - 1;
+    low += (noise - low) * 0.22;
+    if (Math.random() < (t < 0.14 ? 0.006 : 0.0012) && t < 0.32) crackle = Math.random() * 2 - 1;
+    crackle *= 0.985;
+    const stroke = t < 0.32 ? Math.abs(Math.sin(Math.PI * t / 0.16)) : 0; // two saws of the blade
+    const teeth = 0.55 + 0.45 * Math.sin(t * Math.PI * 2 * 85);
+    const knock = t > 0.32 ? Math.sin(t * Math.PI * 2 * 190) * Math.exp(-(t - 0.32) * 45) : 0;
+    data[i] = (noise - low) * stroke * teeth * 0.28 + low * stroke * 0.35 + crackle * 0.6 + knock * 0.5;
+  }
+  const source = audio.createBufferSource(), soft = audio.createBiquadFilter(), volume = audio.createGain();
+  source.buffer = buffer;
+  soft.type = 'lowpass';
+  soft.frequency.value = 5200;
+  volume.gain.value = 0.2;
+  source.connect(soft).connect(volume).connect(out());
+  source.start();
+}
+function cutSlice() {
+  const i = story.count;
+  topple(i, 0);
+  pieces[i].state = 'free';
+  blade.armed = false;
+  sliceSound();
+  buzz(blade.hand, 0.7, 90);
+  advance();
+  if (story.count === 3) { // the last end of the loaf counts too
+    pieces[3].state = 'free';
+    topple(3, 0.45); // the end that was left standing goes over too
+    Object.assign(story, { shown: 0 });
+    small = false;
+    write(renderer.xr.isPresenting ? 'Now put all four pieces of bread in the basket. Hold grip to carry one.' : 'Now put all four pieces in the basket. Tap Grip to take one, tap again to place it.');
+    if (!renderer.xr.isPresenting) setTimeout(() => { if (blade.state === 'held') putBack(); }, 500);
+  }
+}
+function chop() { // in the window a click swings the knife for you
+  swing();
+  if (blade.state === 'held' && blade.hand === flatHands[1] && !blade.chop && story.cutting) blade.chop = 0.001;
+}
+function updateBread(dt, t) {
+  const vr = renderer.xr.isPresenting;
+  if (atTable() && !story.station) { // you settle into the best spot and stay there until the bread is away
+    story.station = true;
+    standAt(-5.9, 1.65, 0);
+  }
+  // In the window your view tips down to the board while you stand at it
+  camera.rotation.order = 'YXZ';
+  if (!vr) camera.rotation.x += ((atTable() ? -0.9 : story.bed != null ? -0.7 : 0) - camera.rotation.x) * Math.min(dt * 5, 1);
+  if (!vr && !atTable()) { // walking away puts things down
+    if (blade.state === 'held') putBack();
+    if (flatHands[1].food) letGo(flatHands[1].food);
+  }
+  const rest = restAngles();
+  pile.forEach((f, i) => {
+    if (!f.down || (f.wait -= dt) > 0) return;
+    let x = SPOTS[i];
+    if (f.t < 1) { // over it goes, sliding out to its spot as it tips
+      f.t = Math.min(f.t + dt / 0.45, 1);
+      const k = f.t * f.t;
+      f.angle = rest[i] * k;
+      x = f.from + (SPOTS[i] - f.from) * k;
+      if (f.t === 1) thud(110, 0.07, 0.05);
+    } else f.angle += (rest[i] - f.angle) * Math.min(dt * 12, 1); // slumps if its support is taken away
+    f.slice.position.copy(slicePlace(x, f.angle));
+    f.slice.rotation.z = -f.angle;
+  });
+  guide.visible = story.cutting && story.count < 3;
+  if (guide.visible) guide.position.x = slices[story.count].position.x - 0.0325;
+
+  if (blade.state === 'held') {
+    if (vr && blade.hand === flatHands[1] || !vr && blade.hand !== flatHands[1]) return putBack();
+    if (!vr) { // your hand holds it over the loaf and swings when you chop
+      if (blade.chop) {
+        const was = blade.chop;
+        blade.chop += dt / 0.4;
+        if (was < 0.5 && blade.chop >= 0.5 && story.cutting && story.count < 3) cutSlice();
+        if (blade.chop >= 1) blade.chop = 0;
+      }
+      const lift = 1 - Math.sin(blade.chop * Math.PI);
+      const x = story.cutting && story.count < 3 ? slices[story.count].position.x - 0.0325 : -5.9;
+      // blade flat ahead of you over the loaf, edge down, hand on the handle
+      const hand = blade.hand.group;
+      const wanted = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+        new THREE.Vector3(0, 0, 1), new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0)));
+      pawn.updateWorldMatrix(true, false);
+      hand.quaternion.copy(pawn.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(wanted));
+      hand.scale.setScalar(1.1);
+      hand.position.copy(pawn.worldToLocal(new THREE.Vector3(x, 0.93 + lift * 0.12, 1.33)))
+        .sub(new THREE.Vector3(0, HILT.y, HILT.z).multiplyScalar(1.1).applyQuaternion(hand.quaternion));
+    } else {
+      knife.updateWorldMatrix(true, false);
+      if (!story.cutting || story.count >= 3) return;
+      // Lift the knife clear of the loaf, then bring it down across the gold line
+      const points = [0.09, 0.15, 0.21, 0.27, 0.32].map(x => knife.localToWorld(new THREE.Vector3(x, 0, 0)));
+      const line = guide.position.x;
+      if (Math.min(...points.map(p => p.y)) > 0.98) blade.armed = true;
+      else if (blade.armed && points.some(p => p.y < 0.94 && p.y > 0.7 && Math.abs(p.x - line) < 0.1 && Math.abs(p.z - 1.16) < 0.13)) cutSlice();
+    }
+  } else if (blade.state === 'back') {
+    blade.t = Math.min(blade.t + dt / 0.35, 1);
+    const k = blade.t * blade.t * (3 - 2 * blade.t);
+    knife.position.lerpVectors(blade.from, new THREE.Vector3(-5.78, 0.825, 1.285), k);
+    knife.position.y += Math.sin(k * Math.PI) * 0.08;
+    knife.quaternion.slerpQuaternions(blade.turn, new THREE.Quaternion(), k);
+    if (blade.t === 1) putBack();
+  }
+}
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (!story.cutting || story.count >= 3 || inMenu || blackout || !c.hand || blade.state === 'held') return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    if (touching(knife, palm(c.hand), -0.06, 0.3, 0.1)) takeKnife(c.hand); // your hand has to be on it
+  });
+  c.addEventListener('squeezeend', () => { if (blade.hand && blade.hand === c.hand) dropKnife(); });
+});
+document.querySelectorAll('#press button')[0].addEventListener('pointerdown', chop);
+addEventListener('keydown', e => { if (e.code === 'KeyF' && !e.repeat) chop(); });
+
+// Put you on a spot, looking the way given (0 is toward the far wall of the bedroom)
+function standAt(x, z, yaw) {
+  camera.getWorldDirection(look);
+  turn(yaw - Math.atan2(-look.x, -look.z));
+  camera.getWorldPosition(head);
+  player.position.x += x - head.x;
+  player.position.z += z - head.z;
+  player.position.y = 0;
+  hop = null;
+  base.set(x, 0, z);
+  facing = yaw;
+  head.x = x;
+  head.z = z;
+}
+// The bread station, and whether you are standing at it
+const offStation = (x, z) => Math.hypot(x + 5.95, z - 1.6);
+const atTable = () => story.cutting && offStation(head.x, head.z) < 1.1;
+function startCutting() { // your wife carries on with her own things, away from your spot
+  Object.assign(story, { cutting: true, station: false });
+  for (const p of family) {
+    p.path = [];
+    if (!p.abed && offStation(p.root.position.x, p.root.position.z) < 1.3)
+      p.route = route([p.root.position.x, p.root.position.z], [-4.8, -0.2]);
+  }
+  putBack();
+}
+function walkTo(p, spot) {
+  Object.assign(p, { busy: true, path: [], route: route([p.root.position.x, p.root.position.z], spot) });
+  if (p.bubble) p.bubble.visible = false;
+}
+function sonWaits() { // he heads to his bedroom and waits for you there
+  const son = family[1];
+  walkTo(son, roomOf(son.root.position) === 2 ? [son.root.position.x, son.root.position.z] : [-0.1, -5.2]);
+}
+function releaseFamily() {
+  for (const p of family) if (!p.abed) Object.assign(p, { busy: false, wait: 2 });
+}
+
+// The basket, and the four pieces of bread that belong in it
+const BASKET = { x: -6.23, y: 0.87, z: 1.15 };
+const wicker = new THREE.MeshLambertMaterial({ color: '#9b7238', side: THREE.DoubleSide });
+add(scene, new THREE.CylinderGeometry(0.115, 0.09, 0.075, 18, 1, true), wicker, BASKET.x, 0.818, BASKET.z);
+add(scene, new THREE.CylinderGeometry(0.09, 0.09, 0.008, 18), wicker, BASKET.x, 0.784, BASKET.z);
+for (const [r, y] of [[0.115, 0.856], [0.103, 0.82]]) add(scene, new THREE.TorusGeometry(r, 0.008, 6, 24), mat('#6f4f25'), BASKET.x, y, BASKET.z).rotation.x = Math.PI / 2;
+const ring = add(scene, new THREE.TorusGeometry(0.135, 0.005, 6, 32), new THREE.MeshBasicMaterial({ color: '#ffd23f', fog: false }), BASKET.x, 0.865, BASKET.z);
+ring.rotation.x = Math.PI / 2;
+ring.visible = false;
+const pieces = slices.map(mesh => ({ mesh, state: 'loaf', hand: null, t: 0, slot: 0, from: new THREE.Vector3(), turn: new THREE.Quaternion(),
+  home: new THREE.Vector3(), homeTurn: new THREE.Quaternion() }));
+const collecting = () => story.cutting && story.count >= 3;
+const inBasket = () => pieces.filter(p => p.state === 'basket').length;
+function grabPiece(hand, piece) {
+  const number = pieces.indexOf(piece);
+  if (pile[number]) pile[number].down = false;
+  Object.assign(piece, { state: 'held', hand });
+  hand.food = piece;
+  hand.group.add(piece.mesh);
+  piece.mesh.position.set(0, -0.048, 0.012);
+  piece.mesh.rotation.set(0, 0, Math.PI / 2); // flat against your palm
+  piece.mesh.scale.set(1, 1, 1);
+  thud(240, 0.08, 0.18);
+}
+function detach(piece) {
+  if (piece.hand) piece.hand.food = null;
+  piece.hand = null;
+  piece.mesh.scale.set(1, 1, 1);
+  scene.attach(piece.mesh);
+}
+// Let go near the basket and it hops in; anywhere else it glides back to the board
+function letGo(piece) {
+  detach(piece);
+  const p = piece.mesh.position;
+  if (Math.hypot(p.x - BASKET.x, p.z - BASKET.z) < 0.25 && p.y < 1.35) return intoBasket(piece);
+  Object.assign(piece, { state: 'returning', t: 0 });
+  const number = pieces.indexOf(piece), angle = restAngles(number)[number]; // back to its own spot
+  piece.home.copy(slicePlace(SPOTS[number], angle));
+  piece.homeTurn.setFromAxisAngle(new THREE.Vector3(0, 0, 1), -angle);
+  piece.from.copy(p);
+  piece.turn.copy(piece.mesh.quaternion);
+}
+function intoBasket(piece) {
+  piece.slot = inBasket();
+  Object.assign(piece, { state: 'basket', t: 0 });
+  piece.from.copy(piece.mesh.position);
+  piece.turn.copy(piece.mesh.quaternion);
+  thud(300, 0.1, 0.25);
+  if (collecting()) advance();
+}
+function updatePieces(dt, t) {
+  const vr = renderer.xr.isPresenting;
+  ring.visible = collecting();
+  for (const piece of pieces) {
+    const m = piece.mesh;
+    if (piece.state === 'held') {
+      if (vr === (piece.hand === flatHands[1])) letGo(piece);
+    } else if (piece.state === 'returning') {
+      piece.t = Math.min(piece.t + dt / 0.35, 1);
+      m.position.lerpVectors(piece.from, piece.home, piece.t);
+      m.position.y += Math.sin(piece.t * Math.PI) * 0.08;
+      m.quaternion.slerpQuaternions(piece.turn, piece.homeTurn, piece.t);
+      if (piece.t === 1) {
+        piece.state = 'free';
+        const number = pieces.indexOf(piece);
+        Object.assign(pile[number], { down: true, t: 1, wait: 0, angle: -m.rotation.z });
+      }
+    } else if (piece.state === 'basket' && piece.t < 1) { // they stand side by side in the basket
+      piece.t = Math.min(piece.t + dt / 0.3, 1);
+      m.position.lerpVectors(piece.from, new THREE.Vector3(BASKET.x + (piece.slot - 1.5) * 0.05, BASKET.y, BASKET.z), piece.t);
+      m.position.y += Math.sin(piece.t * Math.PI) * 0.12;
+      m.quaternion.slerpQuaternions(piece.turn, new THREE.Quaternion(), piece.t);
+    }
+  }
+}
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (!collecting() || inMenu || blackout || !c.hand || c.hand.food || c.hand.knife) return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    const at = palm(c.hand), loose = pieces.filter(p => p.state === 'free' || p.state === 'returning');
+    const away = p => p.mesh.position.distanceTo(at);
+    aimFrom(c);
+    const piece = loose.filter(p => away(p) < 0.2).sort((a, b) => away(a) - away(b))[0] ||
+      loose.find(p => ray.ray.intersectsSphere(new THREE.Sphere(p.mesh.position, 0.09)));
+    if (piece) grabPiece(c.hand, piece);
+  });
+  c.addEventListener('squeezeend', () => {
+    if (c.hand?.food) letGo(c.hand.food);
+  });
+});
+
+// ---- Your sword: it lives on your hip; hold grip to draw it, let go to put it away ----
+const sword = new THREE.Group();
+const hiltGrey = mat('#3b3b40');
+add(sword, new THREE.CylinderGeometry(HILT.r, HILT.r, 0.25, 14).rotateZ(Math.PI / 2), skin, -0.06, 0, 0); // long enough for both hands
+for (const x of [-0.158, -0.11, -0.062, -0.014, 0.034]) // bands around the grip
+  add(sword, new THREE.CylinderGeometry(HILT.r * 1.07, HILT.r * 1.07, 0.008, 14).rotateZ(Math.PI / 2), hiltGrey, x, 0, 0);
+add(sword, new THREE.SphereGeometry(0.027, 14, 10), hiltGrey, -0.2, 0, 0); // pommel
+add(sword, new THREE.BoxGeometry(0.022, 0.026, 0.15), hiltGrey, 0.076, 0, 0); // crossguard
+add(sword, new THREE.BoxGeometry(0.62, 0.008, 0.042), skin, 0.395, 0, 0);
+add(sword, new THREE.BoxGeometry(0.5, 0.01, 0.006), hiltGrey, 0.35, 0, 0); // line down the blade
+add(sword, new THREE.ConeGeometry(0.021, 0.08, 4).rotateZ(-Math.PI / 2).scale(1, 0.2, 1), skin, 0.745, 0, 0);
+const holster = new THREE.Group(), sheath = new THREE.Group(); // only a resting spot; nothing to see
+holster.add(sheath);
+scene.add(holster);
+const carry = { state: 'sheathed', hand: null, hip: 0, swing: 0, last: null, quiet: 0, t: 0, trail: [],
+  com: new THREE.Vector3(), v: new THREE.Vector3(), spin: new THREE.Vector3(), from: new THREE.Vector3(), turn: new THREE.Quaternion() };
+const BALANCE = 0.21; // the sword turns about a point just past the crossguard
+function freeOffHand() {
+  if (carry.off) carry.off.sword = false;
+  carry.off = null;
+}
+function sheathe() {
+  freeOffHand();
+  if (carry.hand) carry.hand.sword = false;
+  carry.hand = null;
+  carry.swing = 0;
+  carry.state = 'sheathed';
+  sheath.add(sword);
+  sword.position.set(0, -0.005, 0);
+  sword.rotation.set(0, 0, -Math.PI / 2); // point down, handle up
+}
+sheathe();
+function hang() { // guard resting on the two pegs, point down
+  freeOffHand();
+  if (carry.hand) carry.hand.sword = false;
+  Object.assign(carry, { hand: null, swing: 0, state: 'hung' });
+  scene.add(sword);
+  sword.position.set(PEGS.x, PEGS.y + 0.085, PEGS.z);
+  sword.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2)
+    .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI / 2));
+  thud(150, 0.08, 0.25);
+}
+const atPegs = point => Math.hypot(point.x - PEGS.x, point.z - PEGS.z) < 0.4 && point.y > 0.6 && point.y < 1.9;
+function draw(hand) {
+  carry.hand = hand;
+  carry.state = 'held';
+  carry.trail = [];
+  carry.last = null;
+  carry.power = false;
+  hand.sword = true;
+  hand.group.add(sword);
+  sword.position.set(0, HILT.y, HILT.z);
+  sword.rotation.set(0, hand.side > 0 ? 0 : Math.PI, 0);
+}
+// Leave the hand with whatever speed and spin you gave it
+function throwSword(velocity, spin) {
+  freeOffHand();
+  if (carry.hand) carry.hand.sword = false;
+  carry.hand = null;
+  carry.swing = 0;
+  scene.attach(sword);
+  carry.com.set(BALANCE, 0, 0).applyQuaternion(sword.quaternion).add(sword.position);
+  carry.v.copy(velocity);
+  carry.spin.copy(spin);
+  Object.assign(carry, { state: 'thrown', t: 0 });
+  if (velocity.length() > 5.5) whoosh2(0.22, 900);
+}
+function fly(dt) {
+  const com = carry.com, v = carry.v, room = roomOf(com);
+  v.y -= 9.8 * dt;
+  com.addScaledVector(v, dt);
+  const rate = carry.spin.length();
+  if (rate > 0.01) sword.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(carry.spin.clone().divideScalar(rate), rate * dt));
+  // walls
+  const [minX, maxX, minZ, maxZ] = [[-3.5, 3.5, -3.5, 3.5], [-7.35, -3.95, -1.4, 2.6], [-1.3, 2.5, -6.95, -3.95]][room];
+  if (com.x < minX || com.x > maxX) { com.x = THREE.MathUtils.clamp(com.x, minX, maxX); v.x *= -0.3; carry.spin.multiplyScalar(0.5); }
+  if (com.z < minZ || com.z > maxZ) { com.z = THREE.MathUtils.clamp(com.z, minZ, maxZ); v.z *= -0.3; carry.spin.multiplyScalar(0.5); }
+  // the floor: the moment either end touches it, it is back at your hip
+  const low = Math.min(...[-0.22, 0.79].map(x => new THREE.Vector3(x - BALANCE, 0, 0).applyQuaternion(sword.quaternion).y)) + com.y;
+  if (low < 0.015) return sheathe();
+  sword.position.set(-BALANCE, 0, 0).applyQuaternion(sword.quaternion).add(com);
+}
+
+function whoosh2(loud, pitch) {
+  if (!audio) return;
+  const now = audio.currentTime, source = audio.createBufferSource(), tone = audio.createBiquadFilter(), volume = audio.createGain();
+  const buffer = audio.createBuffer(1, Math.round(audio.sampleRate * 0.25), audio.sampleRate), data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  source.buffer = buffer;
+  tone.type = 'bandpass';
+  tone.Q.value = 2.5;
+  tone.frequency.setValueAtTime(pitch * 0.5, now);
+  tone.frequency.exponentialRampToValueAtTime(pitch, now + 0.1);
+  tone.frequency.exponentialRampToValueAtTime(pitch * 0.4, now + 0.24);
+  volume.gain.setValueAtTime(0.001, now);
+  volume.gain.exponentialRampToValueAtTime(loud, now + 0.09);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+  source.connect(tone).connect(volume).connect(out());
+  source.start(now);
+}
+const atHip = (hand, reach = 0.11) => { // your palm against the handle, from pommel to crossguard
+  holster.updateWorldMatrix(true, true);
+  const line = new THREE.Line3(sheath.localToWorld(new THREE.Vector3(0, 0.2, 0)), sheath.localToWorld(new THREE.Vector3(0, -0.08, 0)));
+  return line.closestPointToPoint(palm(hand), true, new THREE.Vector3()).distanceTo(palm(hand)) < reach;
+};
+// Is this point right on a knife or sword, anywhere from the end of the handle to the tip?
+function touching(thing, point, from, to, reach) {
+  thing.updateWorldMatrix(true, false);
+  const line = new THREE.Line3(thing.localToWorld(new THREE.Vector3(from, 0, 0)), thing.localToWorld(new THREE.Vector3(to, 0, 0)));
+  return line.closestPointToPoint(point, true, new THREE.Vector3()).distanceTo(point) < reach;
+}
+function toss() { // in the window the Grip button throws it where you face
+  camera.getWorldDirection(look);
+  const flat = Math.hypot(look.x, look.z) || 1, fx0 = look.x / flat, fz0 = look.z / flat;
+  throwSword(new THREE.Vector3(fx0 * 4, 1.8, fz0 * 4), new THREE.Vector3(fz0 * 11, 0, -fx0 * 11));
+}
+function swing() { // in the window a click swings for you
+  if (flatHands[1].sword && !carry.swing) { carry.swing = 0.001; whoosh2(0.3, 1100); block(); }
+}
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (inMenu || blackout || atTable() || story.bed != null || !c.hand || c.hand.log || c.hand.knife || c.hand === carry.hand) return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    if (nearQuilt(c.hand)) return; // reaching for a blanket, not your sword
+    if (carry.hand) { // a second hand on the grip
+      if (touching(sword, palm(c.hand), -0.22, 0.06, 0.12)) {
+        carry.off = c.hand;
+        c.hand.sword = true;
+        c.userData.gamepad?.hapticActuators?.[0]?.pulse(0.4, 40);
+      }
+      return;
+    }
+    // draw it from your hip, or catch it while it is loose
+    if (quest.stage === 'gather' || carry.state === 'hung' && quest.stage !== 'arm') return; // it stays put until you are called
+    const loose = carry.state !== 'sheathed' && touching(sword, palm(c.hand), -0.2, 0.77, 0.11);
+    if (loose || carry.state === 'sheathed' && atHip(c.hand)) {
+      draw(c.hand);
+      buzz(c.hand, 0.3, 35);
+    }
+  });
+  c.addEventListener('squeezeend', () => {
+    if (carry.off && carry.off === c.hand) return freeOffHand();
+    if (!carry.hand || carry.hand !== c.hand) return;
+    if (carry.off) { // your other hand still has it, so it stays with that one
+      const keep = carry.off;
+      freeOffHand();
+      c.hand.sword = false;
+      return draw(keep);
+    }
+    if (night.stage === 'sword' && atPegs(palm(c.hand))) { buzz(c.hand, 0.4, 50); return hang(); }
+    if (atHip(c.hand, 0.22)) return sheathe(); // slid straight back in
+    const trail = carry.trail, a = trail[0], b = trail[trail.length - 1];
+    const v = new THREE.Vector3(), spin = new THREE.Vector3();
+    if (a && b && b.t > a.t) {
+      const span = b.t - a.t, d = b.q.clone().multiply(a.q.clone().invert());
+      if (d.w < 0) d.set(-d.x, -d.y, -d.z, -d.w);
+      const sine = Math.hypot(d.x, d.y, d.z);
+      if (sine > 1e-4) spin.set(d.x, d.y, d.z).multiplyScalar(Math.min(2 * Math.atan2(sine, d.w) / span, 20) / sine);
+      v.copy(b.p).sub(a.p).multiplyScalar(1.2 / span).clampLength(0, 8);
+    }
+    throwSword(v, spin);
+  });
+});
+function buzz(hand, strength, ms) {
+  controllers.find(c => c.hand && c.hand === hand)?.userData.gamepad?.hapticActuators?.[0]?.pulse(strength, ms);
+}
+function buzzSword(strength, ms) { // every hand that is on the grip
+  buzz(carry.hand, strength, ms);
+  if (carry.off) buzz(carry.off, strength, ms);
+}
+// With both fists on the grip, the hand that took it first leads and the other steadies it
+const OFF_HAND = 0.2; // share of the aim that comes from your second hand (0 to 1)
+function twoHands() {
+  const main = controllers.find(c => c.hand && c.hand === carry.hand), off = controllers.find(c => c.hand && c.hand === carry.off);
+  if (!main || !off) return freeOffHand();
+  const grip = new THREE.Vector3(0, HILT.y, HILT.z);
+  const hand = carry.hand.group, other = carry.off.group;
+  const front = grip.clone().applyQuaternion(hand.quaternion).add(hand.position);
+  const way = front.clone().sub(off.grip.position), apart = way.length();
+  if (apart > 0.45) return freeOffHand(); // pulled right away from it
+  const blade = new THREE.Vector3(carry.hand.side, 0, 0).applyQuaternion(hand.quaternion);
+  if (apart > 0.04) {
+    way.divideScalar(apart);
+    way.lerpVectors(blade, way, OFF_HAND).normalize(); // mostly where your leading hand points
+    hand.quaternion.premultiply(new THREE.Quaternion().setFromUnitVectors(blade, way));
+    hand.position.copy(front).sub(grip.clone().applyQuaternion(hand.quaternion));
+    blade.copy(way);
+  }
+  // your other fist closes round the grip just behind
+  const own = new THREE.Vector3(carry.off.side, 0, 0).applyQuaternion(other.quaternion);
+  other.quaternion.premultiply(new THREE.Quaternion().setFromUnitVectors(own, blade));
+  other.position.copy(front).addScaledVector(blade, -0.115).sub(grip.clone().applyQuaternion(other.quaternion));
+}
+// Which way your head faces, steady even when you look straight down at your hip
+const headingOf = (ahead, crown) => Math.atan2(-(ahead.x - crown.x * ahead.y), -(ahead.z - crown.z * ahead.y));
+const SWING = { tip: 7, arm: 1.6 }; // metres a second
+// The white streak left behind a hard swing: a ribbon between recent places of the blade
+const STREAK = 24, streak = [];
+const streakShape = new THREE.BufferGeometry();
+const streakAt = new Float32Array(STREAK * 6), streakColor = new Float32Array(STREAK * 8);
+streakShape.setAttribute('position', new THREE.BufferAttribute(streakAt, 3));
+streakShape.setAttribute('color', new THREE.BufferAttribute(streakColor, 4));
+streakShape.setIndex(Array.from({ length: STREAK - 1 }, (_, i) => [0, 1, 2, 1, 3, 2].map(n => n + i * 2)).flat());
+streakShape.setDrawRange(0, 0);
+const ribbon = new THREE.Mesh(streakShape, new THREE.MeshBasicMaterial({ color: '#ffffff', vertexColors: true, transparent: true,
+  depthWrite: false, side: THREE.DoubleSide, fog: false }));
+ribbon.frustumCulled = false;
+scene.add(ribbon);
+function drawStreak(dt, adding) {
+  for (const point of streak) point.age += dt;
+  while (streak.length && (streak[0].age > 0.1 || streak.length >= STREAK)) streak.shift();
+  if (adding) {
+    sword.updateWorldMatrix(true, false);
+    streak.push({ age: 0, a: sword.localToWorld(new THREE.Vector3(0.56, 0, 0)), b: sword.localToWorld(new THREE.Vector3(0.78, 0, 0)) });
+  }
+  streak.forEach((point, i) => {
+    const fade = Math.max(1 - point.age / 0.16, 0);
+    streakAt.set([point.a.x, point.a.y, point.a.z, point.b.x, point.b.y, point.b.z], i * 6);
+    streakColor.set([1, 1, 1, 0, 1, 1, 1, 0.22 * fade], i * 8);
+  });
+  streakShape.attributes.position.needsUpdate = true;
+  streakShape.attributes.color.needsUpdate = true;
+  streakShape.setDrawRange(0, Math.max(streak.length - 1, 0) * 6);
+}
+function updateSword(dt) {
+  const vr = renderer.xr.isPresenting;
+  const busy = atTable() || story.bed != null; // hands full
+  if (carry.hand && (busy || vr === (carry.hand === flatHands[1])) || busy && !carry.hand && carry.state !== 'sheathed' && carry.state !== 'hung') sheathe();
+  // It simply turns with your head, a moment behind, however you look
+  camera.getWorldDirection(look);
+  const crown = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()));
+  const yaw = headingOf(look, crown), off = Math.atan2(Math.sin(yaw - carry.hip), Math.cos(yaw - carry.hip));
+  carry.hip += off * (1 - Math.exp(-dt * 30));
+  // Its height is set once from how tall you are, then stays put however your head moves
+  if (carry.vr !== vr) Object.assign(carry, { vr, height: null, settle: 1 });
+  carry.settle -= dt;
+  if (carry.height === null && carry.settle <= 0 && stand > 0.7) carry.height = stand - 0.7;
+  holster.visible = !busy && !inMenu;
+  const hipSide = settings.side === 'right' ? 1 : -1;
+  holster.position.set(head.x + hipSide * Math.cos(carry.hip) * 0.17 - Math.sin(carry.hip) * 0.04, Math.max(carry.height ?? stand - 0.7, 0.88), // high enough that the tip clears the floor
+   
+    head.z - hipSide * Math.sin(carry.hip) * 0.17 - Math.cos(carry.hip) * 0.04);
+  sheath.rotation.z = hipSide * 0.1;
+  holster.rotation.y = carry.hip;
+  if (carry.swing) {
+    carry.swing += dt / 0.35;
+    if (carry.swing >= 1) carry.swing = 0;
+    else flatHands[1].group.rotation.x = -0.6 - Math.sin(carry.swing * Math.PI) * 1.6;
+  }
+  // Loose for a second, then it flies home
+  if (carry.state === 'thrown') {
+    carry.t += dt;
+    for (let n = 0; n < 4 && carry.state === 'thrown'; n++) fly(dt / 4);
+    if (carry.state === 'thrown' && carry.t >= 1) {
+      Object.assign(carry, { state: 'back', t: 0 });
+      carry.from.copy(sword.position);
+      carry.turn.copy(sword.quaternion);
+    }
+  } else if (carry.state === 'back') {
+    carry.t = Math.min(carry.t + dt / 0.3, 1);
+    holster.updateWorldMatrix(true, true);
+    const k = carry.t * carry.t * (3 - 2 * carry.t);
+    const home = sheath.localToWorld(new THREE.Vector3(0, -0.005, 0));
+    const upright = sheath.getWorldQuaternion(new THREE.Quaternion()).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI / 2));
+    sword.position.lerpVectors(carry.from, home, k);
+    sword.quaternion.slerpQuaternions(carry.turn, upright, k);
+    if (carry.t === 1) sheathe();
+  }
+  if (vr && carry.hand) { // the same while you hold it
+    sword.updateWorldMatrix(true, false);
+    if ([-0.22, 0.79].some(x => sword.localToWorld(new THREE.Vector3(x, 0, 0)).y < 0.015)) {
+      buzzSword(0.5, 60);
+      sheathe();
+    }
+  }
+  carry.quiet -= dt;
+  let slashing = !vr && carry.swing > 0.1 && carry.swing < 0.8; // a click in the window is always a full swing
+  if (vr && carry.hand) { // only a swing with real effort behind it cuts the air
+    sword.updateWorldMatrix(true, false);
+    const tip = sword.localToWorld(new THREE.Vector3(0.75, 0, 0)).sub(head); // measured from you, so walking makes no noise
+    const grip = sword.getWorldPosition(new THREE.Vector3()).sub(head);
+    if (carry.last) {
+      const tipSpeed = tip.distanceTo(carry.last.tip) / dt, armSpeed = grip.distanceTo(carry.last.grip) / dt;
+      // your arm has to move as well as your wrist; once going, the trail lasts until you slow down
+      const hard = tipSpeed > SWING.tip && armSpeed > SWING.arm;
+      if (hard && !carry.power && carry.quiet <= 0) { whoosh2(0.28, 1100); carry.quiet = 0.3; }
+      carry.power = hard || carry.power && tipSpeed > SWING.tip * 0.65;
+      slashing = carry.power;
+    }
+    carry.last = { tip, grip };
+    const now = performance.now() / 1000; // recent movement, for throwing
+    carry.trail.push({ p: sword.getWorldPosition(new THREE.Vector3()), q: sword.getWorldQuaternion(new THREE.Quaternion()), t: now });
+    while (carry.trail.length > 2 && now - carry.trail[0].t > 0.09) carry.trail.shift();
+  }
+  drawStreak(dt, slashing && !!carry.hand);
+}
+
 // Your son's wooden spoon
 const spoon = new THREE.Group();
 add(spoon, new THREE.BoxGeometry(0.06, 0.7, 0.06), mat('#8a6238'), 0, 0.35, 0);
 add(spoon, new THREE.SphereGeometry(0.11, 12, 10), mat('#8a6238'), 0, 0.75, 0).scale.set(1, 1.3, 0.5);
 spoon.position.set(0.36, 0.75, -0.1);
 spoon.visible = false;
-family[1].root.add(spoon);
-// Blankets drawn up once a child is tucked in
-const covers = [[-1.02, '#27415f'], [2.22, '#8c3b4a']].map(([x, c]) => {
-  const m = add(scene, new THREE.BoxGeometry(0.72, 0.14, 0.75), mat(c), x, 0.72, -5.9);
-  m.visible = false;
-  return m;
+family[1].root.add(spoon); // he carries it in the duel only
+// ---- Bedtime: each blanket lies halfway up, and you pull it to their chin ----
+const TUCK = { from: -6.13, to: -6.5, foot: -5.6, wide: 0.37 };
+const BEDSIDE = [{ x: -0.42, yaw: Math.PI / 2 }, { x: 1.62, yaw: -Math.PI / 2 }]; // where you stand to reach each bed
+function line(m, tint) { // a second face underneath, faintly lit so it never reads as a hole
+  m.material.side = THREE.FrontSide;
+  const under = new THREE.Mesh(m.geometry, new THREE.MeshLambertMaterial({ color: tint, emissive: '#0a0705', map: dirt, side: THREE.BackSide }));
+  under.frustumCulled = false;
+  m.add(under);
+}
+const quilts = [[-1.02, '#27415f', 0.62], [2.22, '#8c3b4a', 0.55]].map(([x, color, size]) => {
+  const spread = add(scene, new THREE.BoxGeometry(0.7, 0.06, 0.95), mat(color), x, 0.43, -6.07); // how the bed looks by day
+  const sheet = (tint, rows) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, 16, rows), new THREE.MeshLambertMaterial({ color: tint, map: dirt, side: THREE.DoubleSide }));
+    m.visible = false;
+    m.frustumCulled = false;
+    scene.add(m);
+    line(m, '#b9a98a');
+    return m;
+  };
+  return { x, size, spread, cloth: sheet(color, 18), hem: sheet('#ded3b8', 2), edge: TUCK.from, lift: 0, across: 0,
+    done: false, held: null, from: 0, start: 0, rustled: 0 };
 });
+// Height of the blanket where it drapes over the child
+function drape(q, across, z) {
+  if (q.empty) return 0.447;
+  const feet = -6.7 + 1.5 * q.size, neck = feet - 1.29 * q.size;
+  const along = THREE.MathUtils.clamp((feet - z) / (feet - neck), 0, 1), round = q.size * (0.36 - 0.2 * along);
+  const over = THREE.MathUtils.clamp((feet + 0.1 - z) / 0.12, 0, 1); // falls away past their base
+  return 0.437 + Math.max(0.635 + round - 0.437, 0) * over * Math.max(0, 1 - Math.pow(Math.abs(across) / (round + 0.1), 4));
+}
+function shapeQuilt(q) {
+  for (const [m, length, raise] of [[q.cloth, TUCK.foot - q.edge, 0], [q.hem, 0.075, 0.012]]) {
+    const at = m.geometry.attributes.position, uv = m.geometry.attributes.uv;
+    for (let i = 0; i < at.count; i++) {
+      const across = (uv.getX(i) - 0.5) * 2 * TUCK.wide, z = q.edge + (1 - uv.getY(i)) * length;
+      // the part in your fingers stretches up toward your hand
+      const tug = Math.exp(-(((across - q.across) / 0.15) ** 2)) * Math.max(0, 1 - (z - q.edge) / 0.32);
+      at.setXYZ(i, q.x + across, drape(q, across, z) + raise + q.lift * tug, z - q.lift * 0.3 * tug);
+    }
+    at.needsUpdate = true;
+    m.geometry.computeVertexNormals();
+  }
+}
+function layOut() { // bedtime: swap the day's spread for the half-drawn blankets
+  for (const q of quilts) {
+    q.spread.visible = false;
+    q.cloth.visible = q.hem.visible = true;
+    shapeQuilt(q);
+  }
+}
+function rustle(loud) {
+  if (!audio) return;
+  const rate = audio.sampleRate, buffer = audio.createBuffer(1, Math.round(rate * 0.18), rate), data = buffer.getChannelData(0);
+  let low = 0;
+  for (let i = 0; i < data.length; i++) {
+    const noise = Math.random() * 2 - 1;
+    low += (noise - low) * 0.25;
+    data[i] = (low - noise * 0.1) * Math.sin(Math.PI * i / data.length) ** 2;
+  }
+  const source = audio.createBufferSource(), volume = audio.createGain();
+  source.buffer = buffer;
+  volume.gain.value = loud;
+  source.connect(volume).connect(out());
+  source.start();
+}
+function tuck(k) {
+  const q = quilts[k];
+  Object.assign(q, { done: true, held: null, edge: TUCK.to });
+  family[k + 1].asleep = true; // their eyes close
+  story.bed = null; // you can get up again
+  dusk -= 0.22; // the house grows darker
+  rustle(0.4);
+  advance();
+}
+function pullStep(k) { // in the window, each click draws it up a little
+  const q = quilts[k];
+  q.edge = Math.max(q.edge - 0.13, TUCK.to);
+  rustle(0.3);
+  if (q.edge <= TUCK.to) tuck(k);
+  else shapeQuilt(q);
+}
+const bedtime = () => story.active && story.i === 3 && !inMenu && !blackout;
+// Is this hand on the turned-down edge of a blanket?
+const onHem = (q, point) => Math.abs(point.x - q.x) < TUCK.wide + 0.1 && Math.abs(point.z - q.edge) < 0.22 &&
+  Math.abs(point.y - drape(q, point.x - q.x, q.edge)) < 0.25;
+const nearQuilt = hand => bedtime() && quilts.some(q => !q.done && onHem(q, palm(hand)));
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (!bedtime() || !c.hand || c.hand.sword || c.hand.log) return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    const q = quilts[story.bed]; // your hand has to be on the blanket
+    if (!q || q.done || q.held || !onHem(q, palm(c.hand))) return;
+    Object.assign(q, { held: c, start: q.edge, rustled: q.edge, from: palm(c.hand).z });
+    rustle(0.3);
+    buzz(c.hand, 0.4, 40);
+  });
+  c.addEventListener('squeezeend', () => {
+    quilts.forEach((q, k) => {
+      if (q.held !== c) return;
+      q.held = null;
+      if (q.edge <= TUCK.to + 0.07) tuck(k);
+    });
+  });
+});
+// ---------------- Night: your wife turns in, you follow, and your eyes close ----------------
+BEDSIDE.push({ x: -1.2, z: -2.3, yaw: Math.PI / 2 }); // your side of the big bed
+const MARRIED = { left: -3.22, right: -1.58, foot: -1.45, open: -2.35, closed: -2.8, yours: -2.0, hers: -2.8, pillow: -3.12 };
+const night = { stage: 'day', timer: 5, t: 0, edge: MARRIED.open, lying: 0, dusk: 1, flap: 0, gloom: 0, gripZ: -2.05, held: null, rap: 9 };
+const sheetOf = (tint, rows) => {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, 30, rows), new THREE.MeshLambertMaterial({ color: tint, map: dirt, side: THREE.DoubleSide }));
+  m.visible = false;
+  m.frustumCulled = false;
+  scene.add(m);
+  return m;
+};
+const cover = sheetOf('#6e2420', 20), turnDown = sheetOf('#ded3b8', 2);
+line(cover, '#b9a98a');
+line(turnDown, '#ded3b8');
+// flap is how far your near side of the blanket is lifted off the bed
+function coverAt(x, z, raise, into = new THREE.Vector3()) {
+  // it rises over whoever is underneath
+  const hump = (middle, tall) => tall * Math.max(0, 1 - Math.abs((x - middle) / 0.4) ** 4) * THREE.MathUtils.clamp((-1.5 - z) / 0.25, 0, 1);
+  const side = THREE.MathUtils.clamp((x + 2.4) / (MARRIED.right + 2.4), 0, 1), near = Math.exp(-(((z - night.gripZ) / 0.5) ** 2));
+  return into.set(x - night.flap * 0.25 * side * near,
+    0.53 + raise + Math.max(hump(MARRIED.hers, family[0].abed ? 0.48 : 0), hump(MARRIED.yours, 0.25 * night.lying)) + night.flap * side * side * near, z);
+}
+function shapeCover() {
+  const point = new THREE.Vector3();
+  for (const [m, length, raise] of [[cover, MARRIED.foot - night.edge, 0], [turnDown, 0.1, 0.015]]) {
+    const at = m.geometry.attributes.position, uv = m.geometry.attributes.uv;
+    for (let i = 0; i < at.count; i++) {
+      coverAt(THREE.MathUtils.lerp(MARRIED.left, MARRIED.right, uv.getX(i)), night.edge + (1 - uv.getY(i)) * length, raise, point);
+      at.setXYZ(i, point.x, point.y, point.z);
+    }
+    at.needsUpdate = true;
+    m.geometry.computeVertexNormals();
+  }
+}
+// Eyelids: black that closes from above and below. open runs from 1 (wide) to 0 (shut)
+const lids = new THREE.Mesh(new THREE.SphereGeometry(0.3, 32, 24), new THREE.ShaderMaterial({
+  uniforms: { open: { value: 1 } }, side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec3 seen; void main() { vec4 p = modelViewMatrix * vec4(position, 1.0); seen = p.xyz; gl_Position = projectionMatrix * p; }',
+  fragmentShader: 'uniform float open; varying vec3 seen; void main() { vec3 d = normalize(seen); float edge = open * 1.35 - 0.2 - d.x * d.x * 0.25 * open; gl_FragColor = vec4(0.0, 0.0, 0.0, smoothstep(edge - 0.14, edge + 0.14, abs(d.y))); }'
+}));
+lids.renderOrder = 1000;
+lids.visible = false;
+lids.frustumCulled = false;
+scene.add(lids);
+// Three heavy knocks on the front door, muffled by the house. They skip the master volume
+function knock() {
+  night.rap = 0; // he hops up to the door, then taps with each sound
+  if (!audio) return;
+  const walls = audio.createBiquadFilter();
+  walls.type = 'lowpass';
+  walls.frequency.value = 900;
+  walls.connect(audio.destination);
+  night.walls = walls; // so knocks still to come can be cut off when the door opens
+  for (const [when, loud] of [[0.9, 0.8], [1.32, 0.9], [1.74, 1]]) {
+    clack(190, loud, when, 1.7, walls);
+    clack(95, loud * 0.8, when, 1.7, walls);
+  }
+}
+function announce(title, text, seconds, note = '') {
+  small = false;
+  story.note = note;
+  Object.assign(story, { shown: 0, after: seconds });
+  write(text, '', title);
+  moveSound();
+}
+function fallAsleep() {
+  if (night.stage !== 'beside') return;
+  if (carry.state !== 'sheathed' && carry.state !== 'hung') sheathe();
+  camera.getWorldPosition(head);
+  camera.getWorldDirection(look);
+  look.applyQuaternion(player.quaternion.clone().invert()); // which way your head is turned, within the room you stand in
+  const turnedBy = Math.atan2(-look.x, -look.z), offset = player.worldToLocal(head.clone());
+  Object.assign(night, { stage: 'sleep', t: 0, dusk, from: head.clone(), offset, high: offset.y,
+    yawFrom: player.rotation.y + turnedBy, turnedBy, watch, camYaw: camera.rotation.y, awake: false, rising: null, knocked: 0, lifted: night.flap, held: null });
+  story.bed = null;
+  story.bed = null;
+  story.sleep = true;
+  story.after = 0;
+  watch = false;
+  playMusic(false, 8);
+}
+controllers.forEach(c => c.addEventListener('squeezestart', () => {
+  if (inMenu || blackout) return;
+  if (night.stage === 'sleep' && night.awake) return getUp(); // either grip will do
+  if (night.stage !== 'beside' || !c.hand) return;
+  placeHand(c);
+  c.hand.group.updateWorldMatrix(true, false);
+  const at = palm(c.hand); // take hold of the near side of the blanket
+  if (Math.abs(at.x - MARRIED.right) < 0.32 && at.z > night.edge - 0.2 && at.z < night.edge + 0.95 && Math.abs(at.y - 0.56) < 0.3) {
+    Object.assign(night, { held: c, grabbed: at.y, lifted: night.flap });
+    buzz(c.hand, 0.4, 40);
+    rustle(0.3);
+  }
+}));
+controllers.forEach(c => c.addEventListener('squeezeend', () => { if (night.held === c) night.held = null; }));
+function liftStep() { // in the window, each click lifts it higher
+  night.flap += 0.14;
+  rustle(0.35);
+  shapeCover();
+  if (night.flap >= 0.35) fallAsleep();
+}
+function followHand(dt) {
+  const c = night.held;
+  if (c?.hand) {
+    c.hand.group.updateWorldMatrix(true, false);
+    const at = palm(c.hand), was = night.flap;
+    night.flap = THREE.MathUtils.clamp(night.lifted + at.y - night.grabbed, 0, 0.55);
+    night.gripZ = THREE.MathUtils.clamp(at.z, night.edge, MARRIED.foot - 0.2);
+    if (Math.floor(night.flap * 9) !== Math.floor(was * 9)) rustle(0.25);
+    shapeCover();
+    if (night.flap >= 0.38) { buzz(c.hand, 0.5, 70); night.held = null; fallAsleep(); }
+  } else if (night.flap > 0 && renderer.xr.isPresenting) { // let go too soon and it drops back
+    night.flap = Math.max(night.flap - dt * 1.2, 0);
+    shapeCover();
+  }
+}
+// Put everything upright again, ready to climb in once more
+wakeUp = () => {
+  if (quest.stage === 'walking' || quest.stage === 'gone') {
+    Object.assign(quest, { stage: 'leave', t: 0 });
+    story.sleep = false;
+    card.visible = lids.visible = false;
+    if (master) master.gain.value = 1;
+    standAt(0, 0.5, Math.PI);
+  }
+  if (night.stage !== 'sleep') return;
+  player.rotation.set(0, Math.PI / 2, 0);
+  player.position.set(-1.1, 0, -2.3);
+  base.set(-1.1, 0, -2.3);
+  Object.assign(night, { stage: 'ready', t: 0, edge: MARRIED.open, lying: 0, flap: 0, held: null, awake: false, rising: null });
+  story.sleep = false;
+  story.after = 0;
+  watch = night.watch;
+  dusk = night.dusk;
+  face.visible = true;
+  lids.visible = false;
+  family[0].asleep = false;
+  if (master) master.gain.value = 1;
+  shapeCover();
+};
+// Where your head and body are, from standing (0, 0) to sitting on the bed (1, 0) to flat on your back (1, 1)
+function restPose(sit, lie) {
+  const target = night.from.clone().lerp(new THREE.Vector3(MARRIED.yours, 1.12, -2.5), sit)
+    .lerp(new THREE.Vector3(MARRIED.yours, 0.82, MARRIED.pillow), lie);
+  const yaw = night.yawFrom + Math.atan2(Math.sin(Math.PI - night.yawFrom), Math.cos(Math.PI - night.yawFrom)) * sit;
+  const tip = Math.PI / 2 * lie; // flat on your back, looking straight up
+  // lean back along the way your head faces, not the way the room was turned
+  const lean = new THREE.Quaternion().setFromEuler(new THREE.Euler(tip, yaw, 0, 'YXZ'));
+  player.quaternion.copy(lean).multiply(new THREE.Quaternion().setFromAxisAngle(THREE.Object3D.DEFAULT_UP, -night.turnedBy));
+  player.position.copy(target).sub(night.offset.clone().applyQuaternion(player.quaternion));
+  pawn.quaternion.copy(lean); // your body stretches out below your head
+  pawn.position.copy(target).sub(new THREE.Vector3(0, night.high, 0).applyQuaternion(lean));
+  body.scale.set(1, night.high - 0.4, 1);
+  belt.position.y = 0.1 + (night.high - 0.4) * 0.52;
+  collar.position.y = night.high - 0.31;
+  face.visible = false;
+  night.lying = lie;
+  
+  shapeCover();
+}
+function getUp() {
+  if (night.stage !== 'sleep' || !night.awake || night.rising !== null) return;
+  night.rising = 0;
+  // you swing your legs out and stand facing the room
+  night.from.set(-1.1, night.high, -2.3);
+  night.yawFrom = -Math.PI / 2;
+  story.after = 0;
+  rustle(0.5);
+}
+const dayAir = scene.background.clone(), nightAir = new THREE.Color('#010103');
+function updateNightfall(dt) { // once the children are in bed, the evening turns to night
+  const dark = night.stage === 'day' ? 0 : 1;
+  if (Math.abs(dark - night.gloom) < 0.001) return;
+  night.gloom += (dark - night.gloom) * Math.min(dt * 0.5, 1);
+  const g = night.gloom;
+  for (const o of outdoors) o.material.color.copy(o.day).multiplyScalar(THREE.MathUtils.lerp(1, o.night, g));
+  scene.background.copy(dayAir).lerp(nightAir, g);
+  scene.fog.color.copy(scene.background);
+  daylight.intensity = 0.9 - 0.89 * g;
+  skylight.intensity = 1.2 - 1.06 * g;
+  flames.slice(0, 6).forEach(f => f.material.color.set('#ffc04d').multiplyScalar(1 - 0.65 * g)); // the chandelier is all but out
+}
+// The front door, on a hinge at its far side from the handle
+const door = new THREE.Group(), knob = new THREE.Group(), DOOR = { open: false, swing: 0, held: null };
+{
+  const HINGE = doorX + 0.55;
+  door.position.set(HINGE, 0, doorZ);
+  scene.add(door);
+  const plank = (w, h, d, color, x, y, z, parent = door) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+    m.position.set(x, y, z);
+    parent.add(m);
+    return m;
+  };
+  for (let i = 0; i < 5; i++) plank(0.218, 2.12, 0.07, i % 2 ? '#4a2f1d' : '#3d2618', doorX - 0.436 + i * 0.218 - HINGE, 1.07, -0.01);
+  for (const y of [0.4, 1.75]) plank(1.05, 0.09, 0.03, '#2b2825', doorX - HINGE, y, -0.055); // iron bands
+  plank(0.08, 0.2, 0.02, '#2b2825', doorX - 0.36 - HINGE, 1.07, -0.055);
+  knob.position.set(doorX - 0.36 - HINGE, 1.07, -0.055);
+  door.add(knob);
+  const brass = mat('#8a7443');
+  const rod = (radius, length, x, z) => {
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, length, 16), brass);
+    m.position.set(x, 0, z);
+    knob.add(m);
+    return m;
+  };
+  rod(0.02, 0.06, 0, -0.03).rotation.x = Math.PI / 2; // stem out of the door
+  rod(HILT.r, 0.15, 0.055, -0.065).rotation.z = Math.PI / 2; // the lever
+}
+const LEVER = new THREE.Vector3(0.065, 0, -0.065); // where your fist closes, measured from the pivot
+const handleAt = () => new THREE.Vector3(doorX - 0.3, 1.07, doorZ - 0.12);
+// Lay a hand round the lever, turned as far as the lever is
+function gripLever(hand) {
+  knob.updateWorldMatrix(true, false);
+  const spin = knob.getWorldQuaternion(new THREE.Quaternion())
+    .multiply(new THREE.Quaternion().setFromAxisAngle(THREE.Object3D.DEFAULT_UP, Math.PI));
+  const spot = knob.localToWorld(LEVER.clone()).sub(new THREE.Vector3(0, HILT.y, HILT.z).applyQuaternion(spin));
+  const parent = hand.group.parent;
+  parent.updateWorldMatrix(true, false);
+  hand.group.position.copy(parent.worldToLocal(spot));
+  hand.group.quaternion.copy(parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(spin));
+  hand.group.scale.setScalar(1);
+  hand.group.visible = true;
+}
+function takeHandle(hand, c) {
+  Object.assign(DOOR, { held: c || hand, hand, start: c?.quaternion.clone(), startY: c?.grip.position.y, turned: 0, clicks: 0 });
+  hand.latch = true;
+  clack(900, 0.2);
+}
+function dropHandle() {
+  if (DOOR.hand) DOOR.hand.latch = false;
+  DOOR.held = DOOR.hand = null;
+}
+// A court messenger: a pawn like any other, with round spectacles and a lantern
+const caller = relative({ size: 0.96, color: '#cbbd9c', sash: '#2e2a35', home: mainArea, start: [doorX - 0.45, wall / 2 + 0.95], extra: (face, figure) => {
+  const dark = mat('#2c2017'), brass = mat('#8a7443');
+  for (const side of [-1, 1]) { // thin round spectacles
+    const rim = part(new THREE.TorusGeometry(0.043, 0.007, 8, 24), dark, 0.027, face);
+    rim.position.set(side * 0.062, 0.027, -0.187);
+    const arm = part(new THREE.BoxGeometry(0.009, 0.01, 0.17), dark, 0.03, face);
+    arm.position.set(side * 0.138, 0.03, -0.11);
+    arm.rotation.y = side * -0.34;
+  }
+  part(new THREE.BoxGeometry(0.04, 0.009, 0.009), dark, 0.037, face).position.z = -0.19;
+  for (const y of [0.9, 1.04]) part(new THREE.SphereGeometry(0.022, 10, 8), brass, y, figure).position.z = -0.135; // coat buttons
+} });
+caller.root.visible = false;
+// His hands float like yours. The right one holds a lantern on a short rod, thumb up
+const flesh = mat('#cbbd9c');
+const hisHand = side => {
+  const hand = makeHand(side);
+  hand.group.traverse(m => { if (m.isMesh) m.material = flesh; });
+  hand.group.scale.setScalar(1.25);
+  caller.root.add(hand.group);
+  return hand;
+};
+function setHand(hand, at, turn) { // put the middle of his fist at a point
+  hand.group.quaternion.copy(turn);
+  hand.group.position.set(0, HILT.y, HILT.z).multiplyScalar(1.25).applyQuaternion(turn).negate().add(at);
+}
+const lampHand = hisHand(-1), lamp = new THREE.Group();
+lamp.position.set(0.35, 0.98, -0.17);
+caller.root.add(lamp);
+setHand(lampHand, lamp.position, new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.3, -Math.PI / 2, 'YXZ')));
+lampHand.latch = true;
+pose(lampHand, [0, 0, 0], 0.07);
+// The other one is only there while he knocks
+const rapHand = hisHand(1), RAP = new THREE.Vector3(-0.05, 1.2, -0.27);
+const knuckles = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0, 'YXZ'));
+setHand(rapHand, RAP, knuckles);
+for (let i = 0; i < 90; i++) pose(rapHand, [1, 1, 1], 0.02); // curled into a fist
+rapHand.group.visible = false;
+{
+  const iron = mat('#2b2825');
+  const bit = (geometry, material, x, y, z) => {
+    const m = new THREE.Mesh(geometry, material);
+    m.position.set(x, y, z);
+    lamp.add(m);
+    return m;
+  };
+  bit(new THREE.CylinderGeometry(0.019, 0.019, 0.27, 12), iron, 0, 0.035, 0); // the rod in his fist
+  bit(new THREE.CylinderGeometry(0.012, 0.012, 0.13, 8), iron, 0, 0.17, -0.06).rotation.x = Math.PI / 2;
+  bit(new THREE.BoxGeometry(0.008, 0.05, 0.008), iron, 0, 0.145, -0.12);
+  bit(new THREE.ConeGeometry(0.08, 0.055, 4), iron, 0, 0.095, -0.12).rotation.y = Math.PI / 4;
+  bit(new THREE.BoxGeometry(0.072, 0.1, 0.072), new THREE.MeshBasicMaterial({ color: '#ffb44d', fog: false }), 0, 0.02, -0.12);
+  for (const x of [-0.041, 0.041]) for (const z of [-0.161, -0.079]) bit(new THREE.BoxGeometry(0.01, 0.11, 0.01), iron, x, 0.02, z);
+  bit(new THREE.BoxGeometry(0.105, 0.02, 0.105), iron, 0, -0.042, -0.12);
+}
+const lampLight = new THREE.PointLight('#ffb35a', 0, 2.2, 1.6); // always in the scene, so lighting it causes no stutter
+scene.add(lampLight);
+const WINDOW_SPOT = [doorX - 0.68, wall / 2 + 0.95], KNOCK_SPOT = [doorX, wall / 2 + 0.45], AWAY_SPOT = [doorX - 0.1, wall / 2 + 0.6]; // standing in the open doorway
+function openDoor() {
+  if (DOOR.open || night.stage !== 'up') return;
+  dropHandle();
+  Object.assign(DOOR, { open: true, since: 0, retreat: true, from: [caller.root.position.x, caller.root.position.z] });
+  night.walls?.disconnect();
+  clack(700, 0.25, 0, 0.6); // the latch lets go
+  story.after = 0;
+  Object.assign(quest, { stage: 'knocking', t: 0, line: 0 });
+}
+controllers.forEach(c => {
+  c.addEventListener('squeezestart', () => {
+    if (inMenu || blackout || night.stage !== 'up' || DOOR.open || !c.hand || c.hand.log || c.hand.sword) return;
+    placeHand(c);
+    c.hand.group.updateWorldMatrix(true, false);
+    if (palm(c.hand).distanceTo(handleAt()) > 0.22) return;
+    takeHandle(c.hand, c);
+    buzz(c.hand, 0.4, 40);
+  });
+  c.addEventListener('squeezeend', () => { if (DOOR.held === c) dropHandle(); });
+});
+function updateDoor(dt) {
+  const c = DOOR.held, hand = DOOR.hand;
+  if (c) {
+    let wrist = 1; // in the window it turns by itself after a click
+    if (c !== hand) { // how far your wrist has rolled since you took hold
+      const d = DOOR.start.clone().invert().multiply(c.quaternion);
+      wrist = 2 * Math.atan2(d.z, d.w);
+      wrist = Math.abs(Math.atan2(Math.sin(wrist), Math.cos(wrist)));
+      wrist = Math.max(wrist, (DOOR.startY - c.grip.position.y) / 0.09); // or simply push it down
+      if (c.grip.getWorldPosition(new THREE.Vector3()).distanceTo(handleAt()) > 0.45) return dropHandle();
+    }
+    // the latch is stiff: it follows your wrist slowly, and ticks as it goes
+    const step = 0.85 * dt;
+    DOOR.turned += THREE.MathUtils.clamp(-THREE.MathUtils.clamp(wrist, 0, 1) - DOOR.turned, -step, step); // negative is down
+    const clicks = Math.floor(Math.abs(DOOR.turned) * 9);
+    if (clicks > DOOR.clicks) {
+      if (c !== hand) buzz(hand, 0.25 + clicks * 0.05, 30);
+    }
+    DOOR.clicks = clicks;
+    knob.rotation.z = DOOR.turned;
+    gripLever(hand);
+    if (Math.abs(DOOR.turned) > 0.65) { if (c !== hand) buzz(hand, 0.7, 90); openDoor(); }
+  } else knob.rotation.z *= 1 - Math.min(dt * 6, 1); // springs back
+  if (!DOOR.open) return;
+  if (DOOR.retreat && !hop) { // step back out of the way of the swinging door
+    DOOR.retreat = false;
+    camera.getWorldPosition(head);
+    if (Math.hypot(head.x - door.position.x, head.z - door.position.z) < 1.35) startHop(doorX - 0.8 - head.x, wall / 2 - 1 - head.z);
+  }
+  if (DOOR.swing < 1) {
+    DOOR.since += dt;
+    DOOR.swing = THREE.MathUtils.clamp((DOOR.since - 0.45) / 2.4, 0, 1);
+    door.rotation.y = -1.75 * THREE.MathUtils.smootherstep(DOOR.swing, 0, 1); // inward
+  }
+}
+// He waits where the window shows him, hops up to knock, and hops back
+function updateCaller(dt) {
+  const man = caller.root;
+  lampLight.intensity = man.visible ? 1.5 + Math.sin(performance.now() * 0.011) * 0.12 : 0;
+  if (!man.visible) return;
+  let x, z, hopping = 0, lean = 0, turn = 0;
+  const between = (a, b, k) => { x = THREE.MathUtils.lerp(a[0], b[0], k); z = THREE.MathUtils.lerp(a[1], b[1], k); hopping = Math.sin(Math.PI * k) * 0.16; };
+  if (DOOR.open) { // out of the door's way, then he looks at you
+    const k = THREE.MathUtils.clamp(DOOR.since / 0.45, 0, 1);
+    between(DOOR.from, AWAY_SPOT, k);
+    night.rap += dt;
+    camera.getWorldPosition(head);
+    turn = Math.atan2(x - head.x, z - head.z);
+  } else {
+    night.rap += dt;
+    const R = night.rap;
+    if (R < 0.6) between(WINDOW_SPOT, KNOCK_SPOT, R / 0.6);
+    else if (R < 2.3) between(KNOCK_SPOT, KNOCK_SPOT, 0);
+    else between(KNOCK_SPOT, WINDOW_SPOT, Math.min((R - 2.3) / 0.6, 1));
+    // three taps, leaning into the door, in time with the sound
+    lean = Math.max(...[0.9, 1.32, 1.74].map(hit => Math.max(0, 1 - Math.abs(R - hit) / 0.16)));
+  }
+  man.position.set(x, hopping, z - 0.09 * lean);
+  man.rotation.set(-0.2 * lean, turn, 0, 'YXZ');
+  man.updateWorldMatrix(true, true);
+  lampLight.position.copy(man.localToWorld(new THREE.Vector3(0.33, 1.02, -0.38)));
+  knockWithHand();
+}
+// ---- The summons: he notices the open door, gives you the news, and leads you out ----
+const quest = { stage: 'none', t: 0, line: 0, said: new Set() };
+const speakers = new Set(); // speech bubbles this part is typing out
+function speak(p, line, at, pitch, hold = 2.4) {
+  say(p, line, 0, hold);
+  Object.assign(p, { spot: at, pitch, left: hold + p.length / TYPE_SPEED });
+  speakers.add(p);
+}
+function knockWithHand() {
+  let up = 0, jab = 0, gone = 0;
+  const tap = (T, hits, width = 0.16) => Math.max(...hits.map(hit => Math.max(0, 1 - Math.abs(T - hit) / width)));
+  if (quest.stage === 'none') { // tapping at the closed door
+    const R = night.rap;
+    up = THREE.MathUtils.smoothstep(R, 0.45, 0.75) * (1 - THREE.MathUtils.smoothstep(R, 2, 2.3));
+    jab = tap(R, [0.9, 1.32, 1.74]);
+  } else if (quest.stage === 'knocking') { // still knocking on thin air, until he notices
+    const T = quest.t;
+    up = THREE.MathUtils.smoothstep(T, 0.3, 0.8);
+    jab = tap(T, [2, 2.24], 0.11);
+    gone = THREE.MathUtils.smoothstep(T, 3.6, 4.6);
+  }
+  rapHand.group.visible = up > 0.01 && gone < 0.99;
+  const size = up * (1 - THREE.MathUtils.smoothstep(gone, 0.5, 1));
+  setHand(rapHand, new THREE.Vector3(RAP.x, RAP.y - 0.45 * gone, RAP.z - 0.11 * jab), knuckles);
+  rapHand.group.scale.setScalar(1.25 * Math.max(size, 0.001));
+}
+const NEWS = ['Oh! Forgive me. I did not hear you open it.', 'War has begun. By order of the King, you are called to join his army.',
+  'Take up your weapon, and tell your family you love them.'];
+// Each in turn steps up to you, and waits for your farewell
+const MEET = [0.35, 1.4], YOURS = [0.35, 2];
+const DEAR = [
+  { wait: [-0.65, 1.15], up: [-2.4, -0.9], meet: MEET, pitch: 520, ask: 'Hug your wife. Put both hands around her.', note: 'Hug your wife',
+    line: 'I love you. Come home to me.' },
+  { wait: [-0.2, 0.8], up: [-0.42, -5.6], meet: MEET, pitch: 760, ask: 'Grip your son\u2019s hand and shake it.', note: 'Shake his hand',
+    line: 'I will look after them, Father.' },
+  { wait: [1.15, 0.95], up: [1.62, -5.6], meet: [0.35, 1.5], pitch: 940, ask: 'Pat your daughter on the head.', note: 'Pat her head',
+    line: 'Come back soon, Papa.' }
+];
+const words = {};
+// His right hand, held out to be shaken
+const sonHand = makeHand(-1), SHAKE = new THREE.Vector3(0.17, 1.2, -0.56);
+sonHand.group.traverse(m => { if (m.isMesh) m.material = mat('#b5aa8e'); });
+sonHand.group.scale.setScalar(1.6);
+const OFFERED = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.14, 0.2, -Math.PI / 2 + 0.14, 'YXZ'));
+sonHand.group.quaternion.copy(OFFERED); // tipped a little, the way a hand is really held out
+sonHand.group.visible = false;
+const PALM = new THREE.Vector3(0, -0.015, 0.044); // middle of the inside of a hand
+// Lay your hand against his, palm to palm, fingers each way round
+function clasp(hand) {
+  family[1].root.updateWorldMatrix(true, true);
+  const meet = sonHand.group.localToWorld(PALM.clone());
+  const turn = family[1].root.getWorldQuaternion(new THREE.Quaternion())
+    .multiply(new THREE.Quaternion().setFromAxisAngle(THREE.Object3D.DEFAULT_UP, Math.PI)).multiply(sonHand.group.quaternion);
+  const spot = meet.sub(PALM.clone().applyQuaternion(turn)), parent = hand.group.parent;
+  parent.updateWorldMatrix(true, false);
+  hand.group.position.copy(parent.worldToLocal(spot));
+  hand.group.quaternion.copy(parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(turn));
+  hand.group.scale.setScalar(1);
+  hand.clasp = true;
+}
+function unclasp() {
+  for (const hand of [...controllers.map(c => c.hand), ...flatHands]) if (hand) hand.clasp = false;
+  quest.holding = null;
+}
+// Once you have hold, his hand and yours stay together and rise and fall with your arm
+function shakeHands() {
+  const c = quest.holding;
+  if (!c) return;
+  if (!c.userData.gamepad?.buttons[1]?.pressed) return unclasp();
+  const rise = c.grip.getWorldPosition(new THREE.Vector3()).y - quest.began;
+  sonHand.group.position.y = SHAKE.y + THREE.MathUtils.clamp(rise, -0.17, 0.17) / family[1].size;
+  clasp(c.hand);
+}
+family[1].root.add(sonHand.group);
+function getOutOfBed(k) {
+  const p = family[k];
+  p.rise = { t: -0.5 * k, from: p.root.position.clone(), turn: p.root.quaternion.clone() };
+  p.asleep = false;
+  if (k) { quilts[k - 1].empty = true; shapeQuilt(quilts[k - 1]); }
+}
+function updateRising(dt) {
+  family.forEach((p, k) => {
+    const up = p.rise;
+    if (!up) return;
+    up.t += dt;
+    const a = THREE.MathUtils.smoothstep(up.t, 0, 1.1), spot = DEAR[k].up;
+    p.root.position.lerpVectors(up.from, new THREE.Vector3(spot[0], 0, spot[1]), a);
+    p.root.position.y += Math.sin(a * Math.PI) * 0.5;
+    p.root.quaternion.slerpQuaternions(up.turn, new THREE.Quaternion(), a);
+    if (up.t < 1.1) return;
+    p.rise = null;
+    Object.assign(p, { abed: false, hop: null, yaw: 0 });
+    p.root.rotation.set(0, 0, 0);
+    if (!k) shapeCover();
+    rustle(0.35);
+    walkTo(p, DEAR[k].wait);
+  });
+}
+const arrived = p => !p.rise && !p.abed && !p.hop && !p.route?.length;
+const facingYou = p => { p.yaw = Math.atan2(p.root.position.x - head.x, p.root.position.z - head.z); };
+const headTop = p => p.root.position.clone().setY(1.68 * p.size);
+// Put one of your window-play hands somewhere, since there is no real one to reach with
+function reachTo(hand, point) {
+  const parent = hand.group.parent;
+  parent.updateWorldMatrix(true, false);
+  hand.group.position.copy(parent.worldToLocal(point.clone()));
+  hand.group.scale.setScalar(1.2);
+}
+// How far along your hug, handshake or pat is, from 0 to 1
+function gesture(k, dt) {
+  const person = family[k], at = person.root.position, vr = renderer.xr.isPresenting;
+  const hands = controllers.filter(c => c.hand).map(c => ({ c, at: palm(c.hand), grip: c.userData.gamepad?.buttons[1]?.pressed }));
+  if (!vr) {
+    if (!quest.auto) return 0;
+    if (k === 0) for (const [i, side] of [[0, -1], [1, 1]]) reachTo(flatHands[i], new THREE.Vector3(at.x + side * 0.28, 1.05, at.z - 0.1));
+    if (k === 1) {
+      sonHand.group.position.y = SHAKE.y + Math.sin(quest.t * 14) * 0.07 / person.size;
+      clasp(flatHands[1]);
+    }
+    if (k === 2) reachTo(flatHands[1], headTop(person).add(new THREE.Vector3(Math.sin(quest.t * 7) * 0.08, 0.05, 0)));
+    return quest.done + dt / 1.6;
+  }
+  let done = quest.done;
+  if (k === 0) { // both arms round her
+    const around = hands.filter(h => Math.hypot(h.at.x - at.x, h.at.z - at.z) < 0.45 && h.at.y > 0.55 && h.at.y < 1.6);
+    if (around.length >= 2) {
+      done += dt / 1.4;
+      if (Math.floor(done * 6) !== Math.floor(quest.done * 6)) around.forEach(h => buzz(h.c.hand, 0.15 + done * 0.3, 60));
+    } else done = Math.max(done - dt, 0);
+  } else if (k === 1) {
+    if (!quest.holding) {
+      sonHand.group.updateWorldMatrix(true, false);
+      const his = sonHand.group.localToWorld(PALM.clone());
+      const taken = hands.find(h => h.grip && h.at.distanceTo(his) < 0.2);
+      if (taken) {
+        const y = taken.c.grip.getWorldPosition(new THREE.Vector3()).y;
+        Object.assign(quest, { holding: taken.c, began: y, extreme: y, way: 0 });
+        buzz(taken.c.hand, 0.4, 50);
+      }
+    } else {
+      const y = quest.holding.grip.getWorldPosition(new THREE.Vector3()).y, moved = y - quest.extreme;
+      if (quest.way && Math.sign(moved) === quest.way) quest.extreme = y;
+      else if (Math.abs(moved) > 0.045) { // a stroke the other way
+        quest.way = Math.sign(moved);
+        quest.extreme = y;
+        done += 0.25;
+        buzz(quest.holding.hand, 0.35, 45);
+      }
+    }
+  } else {
+    const top = headTop(person), hand = hands.find(h => h.at.distanceTo(top) < 0.22);
+    if (hand) {
+      if (quest.last) {
+        const moved = Math.min(hand.at.distanceTo(quest.last), 0.05);
+        done += moved / 0.45;
+        person.face.rotation.x = -Math.min(moved * 6, 0.2); // her head dips
+        if (Math.floor(done * 8) !== Math.floor(quest.done * 8)) buzz(hand.c.hand, 0.2, 30);
+      }
+      quest.last = hand.at;
+    } else quest.last = null;
+  }
+  return done;
+}
+function goodbye(dt) {
+  const k = quest.who, d = DEAR[k], person = family[k];
+  facingYou(person);
+  if (k === 1 && sonHand.group.visible) {
+    shakeHands();
+    pose(sonHand, quest.holding || quest.auto ? [0.55, 0.62, 0.4] : [0.2, 0.34, 0.12], dt);
+  }
+  if (quest.step === 'come' && arrived(person)) {
+    Object.assign(quest, { step: 'greet', t: 0, done: 0, auto: false, holding: null, last: null });
+    if (k === 1) { sonHand.group.visible = true; sonHand.group.position.copy(SHAKE); }
+    else unclasp();
+    announce('FAREWELL', d.ask, 900, d.note);
+  } else if (quest.step === 'greet') {
+    quest.done = gesture(k, dt);
+    if (quest.done >= 1) {
+      quest.step = 'thank';
+      story.after = 0;
+      speak(words, d.line, [person.root.position.x, 1.5 * person.size + 0.5, person.root.position.z], d.pitch, 1.6);
+    }
+  } else if (quest.step === 'thank' && !speakers.has(words)) { // then they step back, and the next comes
+    unclasp();
+    sonHand.group.visible = false;
+    walkTo(person, d.wait);
+    if (++quest.who < DEAR.length) {
+      quest.step = 'come';
+      walkTo(family[quest.who], DEAR[quest.who].meet);
+    } else {
+      quest.stage = 'leave';
+      story.sleep = false;
+      announce('THE SUMMONS', 'It is time. Turn to the messenger at the door.', 900, 'Turn to the messenger');
+    }
+  }
+}
+const card = (() => { // shown on the black at the end
+  const page = document.createElement('canvas');
+  page.width = 768;
+  page.height = 192;
+  const c = page.getContext('2d');
+  c.textAlign = 'center';
+  c.fillStyle = '#e8dfc4';
+  c.font = 'bold 60px Georgia';
+  c.fillText('To be continued\u2026', 384, 90);
+  c.font = '28px Georgia';
+  c.fillStyle = '#8f8570';
+  c.fillText('B or Y (or Menu) goes back', 384, 150);
+  const texture = new THREE.CanvasTexture(page);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.15), new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false, fog: false }));
+  m.renderOrder = 1001;
+  m.visible = false;
+  scene.add(m);
+  return m;
+})();
+function updateQuest(dt) {
+  for (const p of speakers) {
+    p.left -= dt;
+    p.bubble.position.set(...p.spot);
+    if (p.typed < p.length) {
+      p.typed += dt * TYPE_SPEED;
+      if (drawBubble(p)) clack(p.pitch, 0.09, 0, 0.4);
+    }
+    p.bubble.visible = p.left > 0;
+    if (p.left <= 0) speakers.delete(p);
+  }
+  if (quest.stage === 'none') return;
+  quest.t += dt;
+  camera.getWorldPosition(head);
+  const man = caller.root.position;
+  if (quest.stage === 'knocking' && quest.t > 4.9) {
+    Object.assign(quest, { stage: 'news', t: 0 });
+    family.forEach((p, k) => getOutOfBed(k)); // the voices wake them
+  }
+  updateRising(dt);
+  if (quest.stage === 'news' && !speakers.has(caller)) {
+    if (quest.line < NEWS.length) speak(caller, NEWS[quest.line++], [man.x - 0.05, 1.9, man.z - 0.35], 400, 1.8);
+    else {
+      quest.stage = 'arm';
+      if (carry.state === 'hung') announce('THE SUMMONS', 'Take your sword from the pegs by the door.', 900, 'Take your sword');
+    }
+  }
+  if (quest.stage === 'arm' && carry.state === 'sheathed' && !hop) { // armed: now your family
+    Object.assign(quest, { stage: 'gather', step: 'come', who: 0 });
+    standAt(YOURS[0], YOURS[1], 0);
+    story.sleep = true; // you stay where you are until the farewells are done
+    announce('THE SUMMONS', 'Say goodbye to your family.', 900, 'Say goodbye');
+    walkTo(family[0], DEAR[0].meet);
+  }
+  if (quest.stage === 'gather') goodbye(dt);
+  for (const p of family) if (quest.stage === 'gather' || quest.stage === 'leave') if (arrived(p) && p !== family[quest.who]) facingYou(p);
+  camera.getWorldDirection(look);
+  if (quest.stage === 'leave' && !hop && look.z > 0.6 && Math.hypot(head.x - doorX, head.z - 3.1) < 1.5) {
+    Object.assign(quest, { stage: 'walking', t: 0, from: player.position.clone(), head: head.clone(), man: man.clone() });
+    story.sleep = true; // your legs carry you now
+    story.after = 0;
+    speak(caller, 'Stay close to me.', [doorX, 1.9, wall / 2 + 0.3], 400, 2);
+    playMusic(true, 3);
+  }
+  if (quest.stage === 'walking' || quest.stage === 'gone') {
+    const T = quest.t, ease = (a, b) => THREE.MathUtils.smoothstep(T, a, b);
+    // into line with the doorway, out after him, then right along the alley
+    const part = (a, b) => THREE.MathUtils.clamp((T - a) / (b - a), 0, 1), mix = THREE.MathUtils.lerp;
+    const lineUp = ease(0.3, 1.5), out = part(1.5, 3.6), along = part(3.6, 6);
+    const x = mix(mix(quest.head.x, doorX, lineUp), doorX - 1.1, along), z = mix(mix(quest.head.z, 2.9, lineUp), wall / 2 + 0.75, out);
+    const bounce = Math.abs(Math.sin((out * 3 + along * 3) * Math.PI)) * 0.07;
+    player.position.set(quest.from.x + x - quest.head.x, bounce, quest.from.z + z - quest.head.z);
+    const first = ease(0.2, 3), right = part(3, 6.2); // he goes ahead
+    caller.root.position.set(mix(mix(quest.man.x, doorX - 0.1, first), doorX - 2.6, right),
+      Math.abs(Math.sin((first * 3 + right * 6) * Math.PI)) * 0.1, mix(quest.man.z, wall / 2 + 0.85, first));
+    caller.root.rotation.set(0, Math.PI * ease(0.1, 0.8) - Math.PI / 2 * ease(2.8, 3.3), 0);
+    const dark = ease(3.8, 6);
+    lids.material.uniforms.open.value = 1 - dark;
+    lids.visible = dark > 0.001;
+    camera.getWorldPosition(lids.position);
+    if (master) master.gain.value = 1 - ease(4.2, 6.6);
+    if (T > 7) {
+      quest.stage = 'gone';
+      speakers.forEach(p => p.bubble.visible = false);
+      speakers.clear();
+      camera.getWorldDirection(look);
+      card.visible = true;
+      camera.getWorldPosition(card.position).addScaledVector(look, 0.8);
+      camera.getWorldQuaternion(card.quaternion);
+    }
+  }
+}
+function updateNight(dt, t) {
+  if (night.stage === 'up') { // whoever it is will not give up
+    if (DOOR.open) return;
+    if ((night.knocked -= dt) <= 0) { knock(); night.knocked = 11; }
+    return;
+  }
+  const wife = family[0];
+  if (night.stage === 'day') { // a few quiet moments after the children are tucked in
+    if (story.i < TASKS.length || (night.timer -= dt) > 0) return;
+    night.stage = 'sword';
+    if (carry.state !== 'hung') announce('NIGHT', 'Hang your sword on the pegs beside the front door.', 600, 'Hang up your sword');
+    return;
+  }
+  if (night.stage === 'sword') {
+    if (carry.state !== 'hung') return;
+    Object.assign(night, { stage: 'bedtime', t: 0 });
+    announce('NIGHT', 'It is time for bed. Go to your side of the big bed.', 600, 'Go to bed');
+    walkTo(wife, [-2.8, -0.8]);
+    say(wife, 'Come to bed, love.', t, 4);
+    cover.visible = turnDown.visible = true;
+    shapeCover();
+    return;
+  }
+  if (night.stage !== 'sleep') {
+    night.t += dt;
+    // she walks to the foot of the bed, then hops in
+    if (!wife.abed && !night.leap && ((!wife.route?.length && !wife.hop) || night.t > 15)) {
+      night.leap = { t: 0, from: wife.root.position.clone(), turn: wife.root.quaternion.clone() };
+      Object.assign(wife, { abed: true, hop: null, path: [], route: [] });
+      wife.swing.rotation.x = 0;
+      wife.face.rotation.set(0, 0, 0);
+      if (wife.bubble) wife.bubble.visible = false;
+    }
+    if (night.leap && night.leap.t < 1) {
+      const leap = night.leap;
+      leap.t = Math.min(leap.t + dt / 0.9, 1);
+      const k = THREE.MathUtils.smoothstep(leap.t, 0, 1);
+      wife.root.position.lerpVectors(leap.from, new THREE.Vector3(MARRIED.hers, 0.76, MARRIED.pillow + 1.5 * wife.size), k);
+      wife.root.position.y += Math.sin(k * Math.PI) * 0.45;
+      wife.root.quaternion.slerpQuaternions(leap.turn, new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, Math.PI, 0)), k);
+      if (leap.t === 1) rustle(0.35);
+      shapeCover();
+    }
+    const near = !hop && roomOf(head) === 0 && Math.hypot(head.x + 1.2, head.z + 2.35) < 0.95;
+    if ((night.stage === 'bedtime' || night.stage === 'ready') && night.leap?.t === 1 && near) {
+      night.stage = 'beside';
+      story.bed = 2;
+      story.drop = THREE.MathUtils.clamp(stand - 1.3, 0.1, 0.4);
+      standAt(-1.2, -2.3, Math.PI / 2);
+      announce('NIGHT', 'Grab the side of your blanket and lift it up off the bed.', 600, 'Lift the blanket');
+    }
+    if (night.stage === 'beside') followHand(dt);
+    return;
+  }
+  // The rest happens to you: sit, lie back, look up, and let your eyes close
+  const was = night.t;
+  night.t += dt;
+  const T = night.t, ease = (a, b, at = T) => THREE.MathUtils.smootherstep(at, a, b);
+  const passed = when => was < when && T >= when;
+  if (night.rising !== null) { // sitting up and getting out of bed
+    night.rising += dt;
+    const R = night.rising;
+    night.edge = THREE.MathUtils.lerp(MARRIED.open, MARRIED.closed, 1 - ease(0, 1.9, R));
+    restPose(1 - ease(1.9, 3.5, R), 1 - ease(0, 1.9, R));
+    if (master) master.gain.value = 1;
+    if (R >= 3.5) {
+      player.rotation.set(0, night.yawFrom - night.turnedBy, 0);
+      player.position.y = 0;
+      base.set(-1.1, 0, -2.3);
+      Object.assign(night, { stage: 'up', awake: false, rising: null });
+      story.sleep = false;
+      watch = night.watch;
+      face.visible = true;
+      lids.visible = false;
+      announce('NIGHT', renderer.xr.isPresenting ? 'Someone is knocking. Grip the door handle and push it down.' : 'Someone is knocking. Click the door handle.', 8, 'Open the front door');
+    }
+    return;
+  }
+  flatHands.forEach(hand => hand.group.visible = false);
+  if (passed(0.3) || passed(2.1) || passed(3.5)) rustle(0.45);
+  // climb in under the raised blanket, and let it settle over you up to your chin
+  night.flap = night.lifted * (1 - ease(2.2, 3.6));
+  night.edge = THREE.MathUtils.lerp(MARRIED.open, MARRIED.closed, ease(3.4, 4.6));
+  restPose(ease(0.3, 2.3), ease(1.7, 3.9));
+  if (!renderer.xr.isPresenting) camera.rotation.set(-0.75 * (1 - ease(1.7, 3.9)), night.camYaw, 0);
+  // two slow blinks, then your eyes stay shut and the house falls silent
+  const blink = (start, length, shut) => T > start && T < start + length ? Math.sin(Math.PI * (T - start) / length) * shut : 0;
+  let closed = Math.max(blink(6.6, 0.45, 1), blink(8.4, 0.95, 1), ease(10.2, 11.8));
+  let loud = 1 - ease(11.8, 15.3);
+  dusk = THREE.MathUtils.lerp(night.dusk, 0.12, ease(3, 8));
+  if (T > 6.5) family[0].asleep = true;
+  if (passed(20)) { knock(); night.knocked = 9; }
+  if (T > 21.4) { // you stir: a half-open look, one blink, then wide awake
+    closed = 1 - 0.65 * ease(21.4, 22.1) + 0.65 * ease(22.2, 22.5) - ease(22.7, 23.8);
+    loud = ease(21.4, 24);
+    dusk = THREE.MathUtils.lerp(0.12, 0.32, ease(22.7, 25));
+  }
+  if (master) master.gain.value = loud;
+  if (passed(24.2)) {
+    night.awake = true;
+    announce('NIGHT', renderer.xr.isPresenting ? 'Squeeze a grip to get up.' : 'Click your blanket or move to get up.', 600, 'Get up');
+  }
+  if (night.awake) {
+    if ((night.knocked -= dt) <= 0) { knock(); night.knocked = 9; }
+    if (keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || walkStick.held) getUp();
+  }
+  lids.material.uniforms.open.value = 1 - closed;
+  lids.visible = closed > 0.001;
+  camera.getWorldPosition(lids.position);
+  if (T < 24.2) hud.visible = false;
+}
+function updateQuilts(dt) {
+  if (bedtime() && story.bed == null && !hop && roomOf(head) === 2) { // come close and you kneel beside the bed
+    const k = BEDSIDE.findIndex((side, i) => quilts[i] && !quilts[i].done && Math.hypot(head.x - side.x, head.z + 6.3) < 0.95);
+    if (k >= 0) {
+      story.bed = k;
+      story.drop = THREE.MathUtils.clamp(stand - 1.3, 0.1, 0.4);
+      standAt(BEDSIDE[k].x, -6.3, BEDSIDE[k].yaw);
+    }
+  }
+  for (const q of quilts) {
+    if (!q.cloth.visible) continue;
+    let lift = 0;
+    if (q.held) {
+      const was = q.edge, point = palm(q.held.hand);
+      q.edge = THREE.MathUtils.clamp(q.start + point.z - q.from, TUCK.to, TUCK.from + 0.08);
+      q.across = THREE.MathUtils.clamp(point.x - q.x, -0.3, 0.3);
+      lift = THREE.MathUtils.clamp(point.y - drape(q, q.across, q.edge), 0, 0.2);
+      if (Math.abs(q.edge - q.rustled) > 0.05) { rustle(0.22); q.rustled = q.edge; }
+      if (q.edge <= TUCK.to && was > TUCK.to) buzz(q.held.hand, 0.7, 80); // that's far enough
+    }
+    const moved = lift - q.lift;
+    q.lift += moved * Math.min(dt * 14, 1);
+    if (q.held || Math.abs(moved) > 0.002 || q.done) shapeQuilt(q);
+  }
+}
 
 const marker = new THREE.Mesh(new THREE.OctahedronGeometry(0.07), new THREE.MeshBasicMaterial({ color: '#ffd23f', fog: false }));
 marker.visible = false;
@@ -1718,7 +3584,7 @@ function write(big, small, title = 'NEW TASK') {
   if (small) {
     c.fillRect(0, 64, 768, 128);
     c.fillStyle = '#fbf1dc';
-    c.font = 'bold 58px Georgia';
+    c.font = 'bold 50px Georgia';
     c.fillText(small, 384, 130, 730);
   } else {
     c.fillRect(0, 0, 768, 256);
@@ -1737,7 +3603,8 @@ function write(big, small, title = 'NEW TASK') {
   }
   slateTexture.needsUpdate = true;
 }
-const progress = () => `${TASKS[story.i].short}  ${story.count}/${TASKS[story.i].goal}`;
+const progress = () => story.i >= TASKS.length ? story.note || '' : story.i !== 1 ? `${TASKS[story.i].short}  ${story.count}/${TASKS[story.i].goal}`
+  : story.count < 3 ? `Cut bread on gold line  ${story.count}/3` : `Carry bread to the basket  ${story.count - 3}/4`;
 let small = false;
 
 // Talking with your wife in the kitchen
@@ -1746,7 +3613,7 @@ const HER = [-5.35, -0.2], YOU = [-4.45, -0.2];
 const WORDS = [
   ['There you are. I need you to do some things for me before we go to bed.', 'The fire is dying. Throw in three logs from beside the door.'],
   ['That is a proper fire. Thank you.', 'Now would you slice the loaf on the table for me?'],
-  ['Your son has his spoon, and he wants a duel.', 'Go and give him one before bed.'],
+  ['Your son is in the children\u2019s bedroom, and he wants a duel.', 'Go to him there, draw your sword, and block his swings. Gently, now.'],
   ['It is getting late.', 'Tuck the children into bed, then we can rest.']
 ];
 // A way round walls and furniture, so she can walk to the kitchen from anywhere
@@ -1805,7 +3672,7 @@ function summon() {
   Object.assign(story, { stage: 'summon', shown: 0, after: 0 });
   small = false;
   write(story.i ? 'Go back to your wife in the kitchen.' : 'Your wife wants to speak with you.', '', story.i ? 'WELL DONE' : 'A CALL');
-  thud(660, 0.25, 0.12);
+  moveSound();
   wife.busy = true;
   wife.path = [];
   if (wife.bubble) wife.bubble.visible = false;
@@ -1835,6 +3702,8 @@ function nextLine(t) {
   wife.busy = false;
   wife.wait = 2;
   story.stage = 'task';
+  if (story.i === 1) startCutting();
+  if (story.i === 2) sonWaits();
   beginTask();
 }
 function updateTalk(dt, t) {
@@ -1849,15 +3718,16 @@ function updateTalk(dt, t) {
     if (!wife.route.length && !wife.hop && !hop && roomOf(head) === 1 && Math.hypot(head.x - at.x, head.z - at.z) < 1.7) startTalk(t);
   } else if (story.stage === 'talk') {
     story.lineTime += dt;
-    if (story.lineTime > 4.5) nextLine(t);
+    if (story.lineTime > wife.length / TYPE_SPEED + 2.8) nextLine(t);
   }
 }
 
 function beginTask() {
   Object.assign(story, { active: true, count: 0, shown: 0, duel: null });
   small = false;
-  write(TASKS[story.i].full);
-  thud(660, 0.25, 0.12);
+  write(story.i === 1 && !renderer.xr.isPresenting ? 'Walk to the kitchen table. Tap Grip to take the knife, then Trigger to chop.' : TASKS[story.i].full);
+  moveSound();
+  if (story.i === 3) layOut();
   if (story.i === 3) family.slice(1).forEach((kid, k) => { // off to their own beds
     Object.assign(kid, { abed: true, hop: null, path: [] });
     kid.root.position.set(k ? 2.22 : -1.02, 0.62, -6.7 + 1.5 * kid.size);
@@ -1868,61 +3738,300 @@ function beginTask() {
 }
 function advance() {
   story.count++;
-  thud(330, 0.12, 0.25);
+  const quiet = story.i === 0; // nothing over the sound of the fire
+  if (!quiet && !(story.cutting && story.count <= 3)) thud(330, 0.12, 0.25); // bread has its own sound
   if (story.count < TASKS[story.i].goal) return write('', progress());
+  if (story.sparring) { story.sparring = false; releaseFamily(); }
   story.active = false;
   story.duel = null;
   family[1].busy = false;
   spoon.visible = false;
-  thud(520, 0.3, 0.15, 0.12);
-  write('', story.i === TASKS.length - 1 ? 'The house is quiet.' : `Done: ${TASKS[story.i].short}`);
+  if (!quiet) thud(520, 0.3, 0.15, 0.12);
+  write('', story.i === TASKS.length - 1 ? 'The house is quiet.' : 'Task finished');
+  if (story.cutting) { // free to walk again
+    story.cutting = false;
+    releaseFamily();
+    if (!renderer.xr.isPresenting) camera.rotation.x = 0;
+    setTimeout(putBack, 1300);
+  }
   small = true;
   story.after = 3;
   story.i++;
   story.stage = 'wait';
-  story.timer = 4;
+  story.timer = 9; // a little while to look around your home
 }
 // What can be used right now
 function targets() {
-  if (!story.active) return [];
   const spot = (x, y, z, radius, use) => ({ pos: new THREE.Vector3(x, y, z), radius, use });
+  if (night.stage === 'beside' && !renderer.xr.isPresenting) return [spot(MARRIED.right - 0.1, 0.6, night.edge + 0.3, 0.35, liftStep)];
+  if (night.stage === 'up' && !DOOR.open && !renderer.xr.isPresenting) return [spot(doorX - 0.3, 1.07, doorZ - 0.12, 0.3, () => { if (!DOOR.held) takeHandle(flatHands[1]); })];
+  if (quest.stage === 'arm' && carry.state === 'hung' && !renderer.xr.isPresenting) return [spot(PEGS.x, PEGS.y, PEGS.z, 0.45, sheathe)];
+  if (quest.stage === 'gather' && quest.step === 'greet' && !renderer.xr.isPresenting) { // click them
+    const at = family[quest.who].root.position;
+    return [spot(at.x, 1.2 * family[quest.who].size, at.z, 0.4, () => { if (!quest.auto) Object.assign(quest, { auto: true, t: 0 }); })];
+  }
+  if (night.stage === 'sword' && !renderer.xr.isPresenting) return [spot(PEGS.x, PEGS.y, PEGS.z, 0.45, hang)];
+  if (night.awake && night.rising === null && !renderer.xr.isPresenting) {
+    return [spot(MARRIED.right - 0.12, 0.6, night.edge + 0.05, 0.5, getUp)];
+  }
+  if (!story.active) return [];
   if (story.i === 0) { // the marker shows a log to grip, then where to throw it
     if (logs.some(l => l.state === 'held')) return [spot(fx, 1.0, fz - 0.3, 0.5, () => {})];
     const log = loose()[0];
     return log ? [spot(log.mesh.position.x, log.mesh.position.y, log.mesh.position.z, 0.25, () => {})] : [];
   }
-  if (story.i === 1) return [spot(-5.95, 0.9, 0.85, 0.35, () => {
-    const slice = slices[story.count];
-    slice.position.x -= 0.09;
-    slice.position.y = 0.83;
-    slice.rotation.z = 1.35;
-    advance();
-  })];
+  if (story.i === 1) return atTable() ? [] : [spot(-5.95, 1.0, 1.16, 0.3, () => {})]; // then the gold line guides you
   if (story.i === 2) {
-    const son = family[1].root.position;
-    return story.duel ? [] : [spot(son.x, 0.7, son.z, 0.5, () => {
-      story.duel = { t: 0, blocked: false };
-      family[1].busy = true;
-      family[1].path = [];
-      spoon.visible = true;
-    })];
+    return []; // the ! over his head leads you to him
   }
-  return family.slice(1).map((kid, k) => covers[k].visible ? null : spot(k ? 2.22 : -1.02, 0.65, -6.1, 0.55, () => {
-    covers[k].visible = true;
-    dusk -= 0.22; // the house grows darker
-    advance();
-  })).filter(Boolean);
+  if (renderer.xr.isPresenting) return []; // in the headset, only your hand will do
+  return quilts.map((q, k) => q.done ? null : spot(q.x, 0.75, q.edge, 0.3, () => pullStep(k))).filter(Boolean);
 }
 const withinReach = pos => roomOf(head) === roomOf(pos) && Math.hypot(head.x - pos.x, head.z - pos.z) < 2.2;
-function block() {
+function block() { if (story.duel) story.duel.pressed = story.duel.clock; } // the window's click
+const flash = add(scene, new THREE.IcosahedronGeometry(0.07), new THREE.MeshBasicMaterial({ color: '#fff1b0', fog: false, transparent: true }), 0, 0, 0);
+flash.visible = false;
+function endDuel() {
+  story.duel = null;
+  family[1].busy = false;
+  family[1].route = [];
+  spoon.visible = false;
+}
+const UP = new THREE.Vector3(0, 1, 0);
+// A block has to be a movement: this fast (metres a second), this recently (seconds)
+const MOVING = { speed: 0.45, since: 0.35 };
+const WINDUP = [0.85, 0.6]; // seconds: overhead, side swing
+// Red all round your head when a swing lands
+const hurt = add(scene, new THREE.SphereGeometry(0.28, 24, 16), new THREE.MeshBasicMaterial({ color: '#b3140e', side: THREE.BackSide,
+  fog: false, transparent: true, opacity: 0, depthTest: false, depthWrite: false }), 0, 0, 0);
+hurt.renderOrder = 998;
+hurt.visible = false;
+function updateDuel(dt, t) {
+  hurt.material.opacity = Math.max(hurt.material.opacity - dt * 0.8, 0);
+  hurt.visible = hurt.material.opacity > 0;
+  if (hurt.visible) eye().getWorldPosition(hurt.position);
+  const son = family[1], at = son.root.position;
+  flash.material.opacity -= dt * 5;
+  flash.scale.addScalar(dt * 5);
+  flash.visible = flash.material.opacity > 0;
+  if (!story.active || story.i !== 2) return;
+  const dx = head.x - at.x, dz = head.z - at.z, far = Math.hypot(dx, dz), together = roomOf(head) === roomOf(at);
+  if (story.sparring && son.bubble) son.bubble.visible = false; // nothing in your way
+  if (!story.sparring) { // find him in his room first
+    bang.visible = true;
+    bang.position.set(at.x, at.y + 1.5 * son.size + 0.4 + Math.sin(t * 4) * 0.04, at.z);
+    if (roomOf(head) !== 2) return;
+    story.sparring = true;
+    standAt(0.6, -5.0, 0); // middle of the room, the door behind you
+    const place = (p, x, z) => {
+      Object.assign(p, { busy: true, path: [], route: [], hop: null });
+      p.root.position.set(x, 0, z);
+      if (p.bubble) p.bubble.visible = false;
+    };
+    place(son, 0.6, -6.05); // in front of the toy chest
+    son.yaw = Math.PI;
+    family.forEach((p, i) => { // your daughter and anyone else step out to the main room
+      if (p !== son && !p.abed && (i === 2 || roomOf(p.root.position) === 2)) place(p, i === 2 ? 1.8 : -0.6, i === 2 ? 0.6 : 1.6);
+    });
+    return;
+  }
+  if (!story.duel) {
+    if (!carry.hand) { // he wants to see your sword first
+      return;
+    }
+    story.duel = { phase: 'ready', t: 0, clock: 0, kind: 0, pressed: -9, moves: [], was: null };
+    son.busy = true;
+    son.path = [];
+    scene.add(spoon);
+    spoon.visible = true;
+  }
+  if (!story.sparring && (!together || far > 3.2)) return endDuel();
   const duel = story.duel;
-  if (!duel || duel.blocked || duel.t < 0.7 || duel.t > 1.5) return;
-  duel.blocked = true;
-  advance();
+  duel.t += dt;
+  duel.clock += dt;
+  const f = new THREE.Vector3(dx / (far || 1), 0, dz / (far || 1)), r = new THREE.Vector3(-f.z, 0, f.x);
+  if (!son.hop) son.yaw = Math.atan2(-dx, -dz);
+  // he keeps a swing's length away
+  if (duel.phase === 'ready' && !son.hop && !son.route?.length && (far > 1.2 || far < 0.75)) {
+    for (const swerve of [0, 0.6, -0.6, 1.2, -1.2, 1.9, -1.9, 2.6]) { // find room to stand
+      const way = f.clone().applyAxisAngle(UP, swerve), x = head.x - way.x * 0.95, z = head.z - way.z * 0.95;
+      if (free(x, z) && roomOf({ x, z }) === 2) { son.route = [[x, z]]; break; }
+    }
+  }
+  const next = phase => Object.assign(duel, { phase, t: 0 });
+  const blade = u => sword.localToWorld(new THREE.Vector3(0.08 + 0.71 * u, 0, 0));
+  const spark = (where, size) => {
+    flash.position.copy(where);
+    flash.scale.setScalar(size);
+    flash.material.opacity = 1;
+  };
+  const shake = buzzSword;
+  const settle = () => { // your sword goes back to sitting still in your fist
+    if (!carry.hand) return;
+    sword.position.set(0, HILT.y, HILT.z);
+    sword.rotation.set(0, carry.hand.side > 0 ? 0 : Math.PI, 0);
+  };
+  const struck = () => { // his blow gets through
+    next('ready');
+    hurt.material.opacity = 0.5;
+    story.count = 0; // it takes four blocks in a row
+    write('', progress());
+    shake(0.6, 200);
+    thud(220, 0.12, 0.2);
+  };
+  // How fast your blade has been moving lately, measured from your head
+  if (renderer.xr.isPresenting && carry.hand && duel.phase !== 'clash') {
+    sword.updateWorldMatrix(true, false);
+    const now = blade(0.6).sub(head);
+    if (duel.was) duel.moves.push({ at: duel.clock, speed: now.distanceTo(duel.was) / Math.max(dt, 0.001) });
+    duel.was = now;
+    while (duel.moves.length && duel.clock - duel.moves[0].at > MOVING.since) duel.moves.shift();
+  } else {
+    duel.was = null;
+    duel.moves.length = 0;
+  }
+  if (duel.phase === 'ready' && duel.t > (duel.wait ?? 0.9)) {
+    if (carry.hand && !son.hop && far < 1.5) { next('windup'); duel.kind = (duel.kind + 1 + Math.floor(Math.random() * 2)) % 3; duel.wait = 1 + Math.random() * 0.7; }
+  } else if (duel.phase === 'windup' && duel.t > WINDUP[duel.kind ? 1 : 0]) next('strike');
+  else if (duel.phase === 'strike' && duel.t > 0.2) next('hold');
+  else if (duel.phase === 'hold' && duel.t > 0.18) {
+    struck();
+  } else if (duel.phase === 'recoil' && duel.t > 0.28) {
+    next('ready'); // he takes a breath before the next one
+  }
+  // where the spoon points: overhead, from one side, or from the other
+  const side = duel.kind === 1 ? 1 : -1;
+  const back = duel.kind === 0 ? new THREE.Vector3(0, 0.75, 0).addScaledVector(f, -1) : r.clone().multiplyScalar(side).addScaledVector(UP, 0.45).addScaledVector(f, -0.85);
+  const through = f.clone().addScaledVector(UP, 0.3).addScaledVector(r, duel.kind === 0 ? 0 : -0.15 * side);
+  back.normalize();
+  through.normalize();
+  const rest = f.clone().multiplyScalar(0.3).addScaledVector(UP, 1).addScaledVector(r, 0.4).normalize();
+  const cocked = back.clone().addScaledVector(f, -0.7).addScaledVector(UP, 0.15).normalize(); // wound right back
+  // a side swing is a shallow downward sweep: 'round' is how far out to the side the spoon points (radians)
+  const flat = round => f.clone().multiplyScalar(Math.cos(round)).addScaledVector(r, side * Math.sin(round))
+    .addScaledVector(UP, 0.12 + 0.45 * THREE.MathUtils.clamp(round / 2.25, 0, 1)).normalize(); // starts high, cuts down
+  if (duel.kind) {
+    back.copy(flat(1.65));
+    cocked.copy(flat(2.25));
+    through.copy(flat(-0.25));
+  }
+  const chest = THREE.MathUtils.clamp(stand - 0.5, 0.9, 1.25);
+  const k = duel.t;
+  if (duel.phase === 'clash') { // pressed hard against your blade, trembling
+    sword.updateWorldMatrix(true, false);
+    const contact = renderer.xr.isPresenting && carry.hand ? blade(duel.along) : duel.touch.clone();
+    const weight = Math.exp(-k * 4);
+    spoon.position.copy(at).addScaledVector(f, 0.2 + 0.07 * weight);
+    spoon.position.y = duel.height - 0.03 * weight;
+    const aim = contact.clone().sub(spoon.position);
+    aim.y += Math.sin(k * 70) * 0.018;
+    aim.addScaledVector(r, Math.sin(k * 53) * 0.018);
+    spoon.quaternion.setFromUnitVectors(UP, aim.normalize());
+    if (carry.hand) { // the blow drives your sword back, and it judders
+      settle();
+      sword.position.z += 0.03 * weight;
+      sword.rotation.z += Math.sin(k * 60) * 0.09 * (0.25 + weight);
+    }
+    if (duel.clock > duel.grind) {
+      duel.grind = duel.clock + 0.11;
+      spark(contact, 0.3);
+      clink(0.06);
+      shake(0.55, 45);
+      shake(0.3 + 0.5 * weight, 80);
+    }
+    if (k > 0.13 || !carry.hand || contact.distanceTo(spoon.position) > 1.2) { // and he is thrown off
+      settle();
+      duel.from = spoon.quaternion.clone();
+      next('recoil');
+      spark(contact, 0.7);
+      shake(0.8, 90);
+      const last = story.count === TASKS[2].goal - 1;
+      advance();
+      if (last) endDuel();
+    }
+  } else if (duel.phase === 'ready') { // he settles back to his guard
+    const ease = Math.min(dt * 7, 1);
+    spoon.position.lerp(new THREE.Vector3(at.x + f.x * 0.2, 0.8 + at.y, at.z + f.z * 0.2), ease);
+    spoon.quaternion.slerp(new THREE.Quaternion().setFromUnitVectors(UP, rest), ease);
+  } else if (duel.phase !== 'recoil') {
+    const wound = k * 0.85 / WINDUP[duel.kind ? 1 : 0]; // the wind-up, at this swing's pace
+    const load = THREE.MathUtils.smoothstep(wound, 0.3, 0.75); // the extra heave before he lets fly
+    const aim = duel.phase === 'windup' ? rest.clone().lerp(back, Math.min(wound / 0.3, 1)).lerp(cocked, load)
+      : duel.phase !== 'strike' ? through
+      : duel.kind ? flat(2.25 - 2.5 * Math.min(k / 0.2, 1) ** 1.3) : cocked.clone().lerp(through, Math.min(k / 0.2, 1) ** 1.3);
+    // his hand draws back with it, then drives forward
+    const pull = duel.phase === 'windup' ? Math.min(wound / 0.3, 1) + 0.6 * load : duel.phase === 'strike' ? 1.6 * (1 - Math.min(k / 0.2, 1)) : 0;
+    spoon.position.copy(at).addScaledVector(f, 0.2 - 0.24 * pull);
+    const lift = duel.kind ? (duel.phase === 'windup' ? Math.min(wound / 0.3, 1) : 1) : 0; // raised to sweep at your chest
+    spoon.position.y = THREE.MathUtils.lerp(0.8 + at.y + 0.05 * pull, chest, lift);
+    spoon.quaternion.setFromUnitVectors(UP, aim.normalize());
+  } else { // he pulls the spoon back off your blade
+    const pull = Math.min(k / 0.28, 1), ease = pull * pull * (3 - 2 * pull);
+    spoon.position.copy(at).addScaledVector(f, 0.2 - 0.24 * ease);
+    spoon.position.y = THREE.MathUtils.lerp(duel.height, 0.8 + at.y, ease);
+    spoon.quaternion.slerpQuaternions(duel.from, new THREE.Quaternion().setFromUnitVectors(UP, rest), ease);
+  }
+  // You feel any touch, even between his swings
+  if (renderer.xr.isPresenting && carry.hand && duel.phase !== 'clash') {
+    sword.updateWorldMatrix(true, false);
+    spoon.updateMatrixWorld(true);
+    const edge = new THREE.Line3(sword.localToWorld(new THREE.Vector3(0.08, 0, 0)), sword.localToWorld(new THREE.Vector3(0.79, 0, 0)));
+    const within = (point, reach) => edge.closestPointToPoint(point, true, new THREE.Vector3()).distanceTo(point) < reach;
+    let wood = false, body = false;
+    for (let i = 0; i <= 8; i++) wood ||= within(spoon.localToWorld(new THREE.Vector3(0, 0.3 + i * 0.07, 0)), 0.1);
+    for (const y of [0.35, 0.65, 0.95]) body ||= within(new THREE.Vector3(at.x, at.y + y * son.size, at.z), 0.18 * son.size);
+    if (wood && !duel.wood) shake(0.6, 60);
+    if (body && !duel.body) shake(0.35, 90);
+    Object.assign(duel, { wood, body });
+  }
+  // Did your blade meet it?
+  if (duel.phase === 'strike' || duel.phase === 'hold') {
+    let touch = null;
+    if (renderer.xr.isPresenting && carry.hand) {
+      sword.updateWorldMatrix(true, false);
+      spoon.updateMatrixWorld(true);
+      const edge = new THREE.Line3(sword.localToWorld(new THREE.Vector3(-0.2, 0, 0)), sword.localToWorld(new THREE.Vector3(0.79, 0, 0)));
+      for (let i = 0; i <= 10 && !touch; i++) {
+        const point = spoon.localToWorld(new THREE.Vector3(0, 0.3 + i * 0.055, 0));
+        const near = edge.closestPointToPoint(point, true, new THREE.Vector3());
+        if (near.distanceTo(point) < (duel.kind ? 0.16 : 0.11)) {
+          touch = point;
+          duel.along = THREE.MathUtils.clamp((near.distanceTo(edge.start) - 0.28) / 0.71, 0, 1);
+        }
+      }
+    } else if (!renderer.xr.isPresenting && carry.hand && duel.clock - duel.pressed < 0.3) { // in the window, click as he strikes
+      touch = spoon.position.clone().addScaledVector(through, 0.7);
+      duel.along = 0.5;
+    }
+    if (touch && renderer.xr.isPresenting) {
+      if (!duel.moves.some(m => m.speed > MOVING.speed)) { // held out and waiting: he knocks it aside
+        clink(0.15);
+        return struck();
+      }
+      const along = new THREE.Vector3(1, 0, 0).applyQuaternion(sword.getWorldQuaternion(new THREE.Quaternion()));
+      // flat across an overhead; up or down against a swing from the side
+      const crosses = duel.kind === 0 ? Math.abs(along.y) < 0.65 && Math.abs(along.dot(r)) > 0.5 : Math.abs(along.y) > 0.5;
+      if (!crosses) return; // not yet: turn the blade before the blow gets through
+    }
+    if (touch) { // wood meets steel, hard
+      next('clash');
+      Object.assign(duel, { pressed: -9, grind: duel.clock + 0.11, touch: touch.clone(), height: spoon.position.y });
+      spark(touch, 0.8);
+      clink(0.3);
+      shake(1, 160);
+      const last = story.count === TASKS[2].goal - 1;
+    }
+  }
 }
 function useAlongRay() { // ray has already been aimed
-  if (story.stage === 'talk') return void (story.lineTime > 0.6 && (story.lineTime = 99)); // hurry her along
-  if (story.duel) return block();
+  if (!renderer.xr.isPresenting && !atTable()) swing();
+  if (atTable()) return chop();
+  if (story.stage === 'talk') { // first press finishes the line, the next one moves on
+    if (wife.typed < wife.length) { wife.typed = wife.length; drawBubble(wife); story.lineTime = wife.length / TYPE_SPEED; }
+    else if (story.lineTime > 0.6) story.lineTime = 99;
+    return;
+  }
+  if (story.duel) return;
   targets().find(g => withinReach(g.pos) && ray.ray.intersectsSphere(new THREE.Sphere(g.pos, g.radius)))?.use();
 }
 controllers.forEach(c => c.addEventListener('selectstart', () => {
@@ -1942,18 +4051,9 @@ function updateStory(dt, t) {
   // Marker over the next thing to use
   let goal = targets()[0];
   const son = family[1];
-  if (story.duel) {
-    const duel = story.duel;
-    duel.t += dt;
-    if (duel.t > 2.2) { duel.t = 0; duel.blocked = false; }
-    spoon.rotation.x = duel.t < 0.8 ? duel.t * 0.9 : duel.t < 1.4 ? 0.72 - (duel.t - 0.8) * 3.6 : -1.44 + (duel.t - 1.4) * 1.8;
-    const strike = !duel.blocked && duel.t >= 0.7 && duel.t <= 1.5;
-    marker.material.color.set(strike ? '#ff3b2f' : '#ffd23f');
-    goal = { pos: new THREE.Vector3(son.root.position.x, 0.75, son.root.position.z) };
-    // In VR you can also block with your hand
-    if (strike && vr && controllers.some(c => new THREE.Vector3().setFromMatrixPosition(c.matrixWorld).distanceTo(goal.pos) < 0.45)) block();
-    if (story.duel && !withinReach(goal.pos)) { story.duel = null; son.busy = false; spoon.visible = false; }
-  } else marker.material.color.set('#ffd23f');
+  updateDuel(dt, t);
+  if (story.duel) goal = null; // no warning sign: watch his spoon
+  if (story.i >= 3) goal = null; // nothing floating over the children, or over the beds
   marker.visible = !!goal;
   if (goal) {
     marker.position.set(goal.pos.x, goal.pos.y + 0.55 + Math.sin(t * 3) * 0.05, goal.pos.z);
@@ -1985,33 +4085,7 @@ function updateStory(dt, t) {
   viewer.getWorldQuaternion(hud.quaternion);
 }
 
-// Fade to black, swap into the house, fade back. A black bubble round your head works in VR too.
-const veil = new THREE.Mesh(new THREE.SphereGeometry(0.3, 24, 16),
-  new THREE.MeshBasicMaterial({ color: '#000000', side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false }));
-veil.renderOrder = 999;
-veil.visible = false;
-let blackout = null;
-function startGame() {
-  blackout = { t: 0, swapped: false };
-}
-function updateFade(dt, stage, viewer) {
-  if (!blackout) return;
-  blackout.t += dt;
-  if (!blackout.swapped && blackout.t >= 0.75) {
-    blackout.swapped = true;
-    enterHouse();
-  }
-  veil.material.opacity = THREE.MathUtils.clamp(blackout.t < 0.75 ? blackout.t / 0.7 : 1 - (blackout.t - 1) / 0.9, 0, 1);
-  veil.visible = true;
-  viewer.getWorldPosition(veil.position);
-  stage.add(veil);
-  if (blackout.t > 1.9) {
-    blackout = null;
-    veil.visible = false;
-  }
-}
 // An original medieval-style tune: lute, low drone and, second time through, a recorder
-let music = null;
 function composeMusic() {
   const rate = audio.sampleRate, beat = 0.27, total = Math.round(96 * beat * rate);
   const buffer = audio.createBuffer(1, total, rate), data = buffer.getChannelData(0);
@@ -2071,7 +4145,7 @@ function playMusic(on, seconds = on ? 6 : 1) {
     mellow.type = 'lowpass';
     mellow.frequency.value = 1500;
     mellow.Q.value = 0.5;
-    source.connect(mellow).connect(music).connect(audio.destination);
+    source.connect(mellow).connect(music).connect(out());
     source.start();
   }
   const now = audio.currentTime;
@@ -2080,6 +4154,7 @@ function playMusic(on, seconds = on ? 6 : 1) {
   music.gain.linearRampToValueAtTime(on ? 0.24 * settings.volume : 0, now + seconds);
 }
 function enterHouse() {
+  Object.assign(carry, { height: null, settle: 1 }); // measure your height afresh
   playMusic(true);
   inMenu = false;
   scene.add(player);
@@ -2089,6 +4164,38 @@ function enterHouse() {
     Object.assign(wife, { busy: true, path: [], hop: null, yaw: -Math.PI / 2 });
   }
   if (settings.seated) calibrate();
+  if (skipping) { skipping = false; skipToBedtime(); }
+}
+// Testing only (see SKIP_BUTTON): leave the house as it would be with every chore done
+function skipToBedtime() {
+  if (night.stage !== 'day' || story.i >= TASKS.length) return;
+  if (carry.state !== 'sheathed') sheathe();
+  Object.assign(story, { i: TASKS.length, count: 0, stage: 'wait', active: false, cutting: false, sparring: false, duel: null, after: 0 });
+  spoon.visible = false;
+  for (const log of logs) { // the fire has been fed
+    if (burning() >= 3 || log.state === 'burning') continue;
+    if (log.hand) log.hand.log = null;
+    log.hand = null;
+    scene.attach(log.mesh);
+    Object.assign(log, { slot: slots[burning()], state: 'burning' });
+    log.mesh.material = [charred, charred, charred];
+  }
+  layOut(); // and the children are tucked in
+  quilts.forEach((q, k) => {
+    Object.assign(q, { done: true, held: null, edge: TUCK.to });
+    shapeQuilt(q);
+    const kid = family[k + 1];
+    Object.assign(kid, { abed: true, asleep: true, busy: true, hop: null, path: [], route: [] });
+    kid.root.position.set(k ? 2.22 : -1.02, 0.62, -6.7 + 1.5 * kid.size);
+    kid.root.rotation.set(-Math.PI / 2, Math.PI, 0);
+    kid.swing.rotation.x = 0;
+    kid.face.rotation.set(0, 0, 0);
+    if (kid.bubble) kid.bubble.visible = false;
+  });
+  family[0].root.position.set(-1, 0, 0.2);
+  Object.assign(family[0], { busy: true, hop: null, path: [], route: [] });
+  dusk = 0.56;
+  night.timer = 1.5;
 }
 // Hang the board straight ahead of wherever you are looking
 function placeBoard() {
@@ -2099,77 +4206,10 @@ function placeBoard() {
   board.lookAt(head);
 }
 // A soft, low thud, like your own footsteps
-function capture() {
-  if (!audio) return;
-  const tone = audio.createOscillator(), volume = audio.createGain(), now = audio.currentTime;
-  tone.frequency.setValueAtTime(115, now);
-  tone.frequency.exponentialRampToValueAtTime(48, now + 0.11);
-  volume.gain.setValueAtTime(0.0001, now);
-  volume.gain.exponentialRampToValueAtTime(0.28, now + 0.008); // gentle start, no click
-  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-  tone.connect(volume).connect(audio.destination);
-  tone.start(now);
-  tone.stop(now + 0.16);
+function capture() { // a piece set down
+  clack(560, 0.4, 0, 1.2);
 }
 addEventListener('click', e => { if (e.target.closest?.('button')) capture(); }); // on-screen buttons
-function press() {
-  if (blackout) return;
-  const hit = ray.intersectObject(board)[0];
-  if (!hit) return;
-  const y = (1 - hit.uv.y) * 704;
-  const button = buttons.find(b => y >= b.y && y <= b.y + 76 && hit.uv.x > 0.1 && hit.uv.x < 0.9);
-  if (!button) return;
-  capture();
-  button.run();
-  save();
-  if (inMenu) drawMenu();
-}
-const menuLines = controllers.map(c => {
-  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]));
-  line.visible = false;
-  c.add(line);
-  return line;
-});
-function aimFrom(c) {
-  rotation.extractRotation(c.matrixWorld);
-  ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
-  ray.ray.direction.set(0, 0, -1).applyMatrix4(rotation);
-}
-controllers.forEach(c => c.addEventListener('selectstart', () => {
-  if (!inMenu) return;
-  aimFrom(c);
-  press();
-}));
-addEventListener('click', e => {
-  if (!inMenu || renderer.xr.isPresenting || e.target !== renderer.domElement) return;
-  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
-  press();
-});
-document.getElementById('menuButton').onclick = openMenu;
-// B or Y on a controller brings the menu back
-let menuHeld = false;
-function menuShortcut() {
-  const down = controllers.some(c => c.userData.gamepad?.buttons[5]?.pressed);
-  if (down && !menuHeld && !inMenu) openMenu();
-  menuHeld = down;
-}
-function menuFrame(dt) {
-  if (placeIn > 0 && --placeIn === 0) placeBoard();
-  animateHands(dt);
-  controllers.forEach((c, i) => {
-    menuLines[i].visible = renderer.xr.isPresenting;
-    if (!renderer.xr.isPresenting) return;
-    aimFrom(c);
-    const hit = ray.intersectObject(board)[0];
-    menuLines[i].scale.z = hit ? hit.distance : 2;
-  });
-  updateFade(dt, menuScene, camera);
-  renderer.render(menuScene, camera);
-}
-save();
-openMenu();
-
-const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   menuShortcut();
@@ -2188,6 +4228,7 @@ renderer.setAnimationLoop(() => {
       if (Math.abs(axes[2]) > (settings.turning === 'smooth' ? 0.2 : 0.7)) stick = axes[2];
     }
   }
+  if (story.sleep) stick = 0;
   if (settings.turning === 'smooth') turn(-stick * 1.8 * dt);
   else if (stick && !turned && settings.turning !== 'off') turn(-Math.sign(stick) * snapAngle());
   turned = !!stick;
@@ -2200,7 +4241,7 @@ renderer.setAnimationLoop(() => {
   // Head and body hop together, as one
   camera.getWorldPosition(head);
   if (walkStick.held) { moveX = walkStick.x; moveY = walkStick.y; }
-  if (!hop && story.stage !== 'talk' && Math.hypot(moveX, moveY) > 0.3) { // you stay put while she talks
+  if (!hop && !story.sparring && story.bed == null && !story.sleep && !(story.cutting && story.station) && !['talk', 'leaving'].includes(story.stage) && Math.hypot(moveX, moveY) > 0.3) { // held still
     const v = new THREE.Vector3(moveX, 0, moveY).normalize().applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw).multiplyScalar(HOP_LENGTH);
     startHop(v.x, v.z);
   }
@@ -2217,6 +4258,8 @@ renderer.setAnimationLoop(() => {
   const follow = hopping ? 1 : 1 - Math.exp(-dt * 7);
   base.x += (head.x - base.x) * follow;
   base.z += (head.z - base.z) * follow;
+  // dip a little beside a bed, and rise again afterwards
+  if (!hop) player.position.y += ((story.bed != null ? -story.drop : 0) - player.position.y) * Math.min(dt * 5, 1);
   base.y = player.position.y;
   if (hop && hop.t === 1) { hop = null; land(); }
 
@@ -2226,9 +4269,22 @@ renderer.setAnimationLoop(() => {
   else camera.getWorldQuaternion(face.quaternion);
   pawn.position.copy(base);
   pawn.rotation.set(0, watching ? facing : yaw, 0);
-  body.scale.y = stand - 0.4;
-  belt.position.y = 0.1 + (stand - 0.4) * 0.52;
-  collar.position.y = stand - 0.31;
+  // Beside a bed you stoop: the same pawn, a little shorter and leaning over it
+  const stooped = story.bed != null, high = stooped ? stand + player.position.y : stand;
+  const bend = stooped ? 0.32 : 0, tall = high / Math.cos(bend);
+  if (stooped) {
+    pawn.position.y = 0;
+    pawn.rotation.set(0, BEDSIDE[story.bed].yaw, 0);
+  }
+  body.position.y = 0.1;
+  body.scale.set(1, tall - 0.4, 1);
+  belt.position.y = 0.1 + (tall - 0.4) * 0.52;
+  collar.position.y = tall - 0.31;
+  if (stooped) { // hinge just under the head, so your base slides back from the bed
+    const neck = new THREE.Vector3(0, tall - 0.31, 0);
+    pawn.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -bend));
+    pawn.position.set(base.x, neck.y * Math.cos(bend), base.z).sub(neck.applyQuaternion(pawn.quaternion));
+  }
   {
     // Rigid kick: quick swing out, ease back, then one small rock as it settles
     if (hop && hop.to.distanceTo(hop.from) > 0.01) lastDir.copy(hop.to).sub(hop.from).normalize();
@@ -2245,8 +4301,9 @@ renderer.setAnimationLoop(() => {
   collar.scale.set(0.84, 0.4, 0.84);
   if (eye() === camera) {
     const down = THREE.MathUtils.smoothstep(-look.y, 0.2, 0.75);
-    pawn.position.x += Math.sin(yaw) * 0.16 * down;
-    pawn.position.z += Math.cos(yaw) * 0.16 * down;
+    const back = atTable() ? 0.24 : 0.16; // a little further at the table
+    pawn.position.x += Math.sin(yaw) * back * down;
+    pawn.position.z += Math.cos(yaw) * back * down;
   }
 
   // Watching view: off to one side so the kick is easy to see, kept inside the walls
@@ -2262,17 +4319,27 @@ renderer.setAnimationLoop(() => {
   fireSound(dt);
   updateFamily(dt, t);
   animateHands(dt);
-  
-  lantern.intensity = dusk * (12 + Math.sin(t * 11) * 2.5 + Math.sin(t * 23) * 1.5);
+  if (carry.off) twoHands();
+  updateNightfall(dt);
+  lantern.intensity = THREE.MathUtils.lerp(dusk, 0.08, night.gloom) * (12 + Math.sin(t * 11) * 2.5 + Math.sin(t * 23) * 1.5);
   flames.forEach((f, i) => f.scale.y = 1 + Math.sin(t * 17 + i * 2) * 0.25);
   updateStory(dt, t);
   updateLogs(dt, t);
+  updateBread(dt, t);
+  updatePieces(dt, t);
+  updateQuilts(dt);
+  updateSword(dt);
   updateFire(dt, t);
+  updateNight(dt, t);
+  caller.root.visible = night.stage === 'up' || night.stage === 'sleep' && night.t > 12;
+  updateDoor(dt);
+  if (quest.stage !== 'walking' && quest.stage !== 'gone') updateCaller(dt);
+  updateQuest(dt);
   updateFade(dt, scene, eye());
   renderer.render(scene, eye());
 });
+buildHouse = null;
+enterHouse(); // the fade lifts on your finished house
 </script>
 </body>
 </html>
-
-</body></html>
